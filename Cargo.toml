@@ -1,7 +1,11 @@
 [package]
-name="taskbot-ths"
+name="neuratask"
 version="0.13.0"
 edition="2021"
+
+[[bin]]
+name = "NeuraTask"
+path = "src/main.rs"
 
 [dependencies]
 iced={version="0.13",default-features=false,features=["tiny-skia","canvas","fira-sans","tokio","markdown"]}
@@ -38,3 +42,31 @@ iced_tiny_skia={path="vendor/iced_tiny_skia"}
 
 [features]
 gpu=["iced/wgpu"]
+
+[target.'cfg(windows)'.dependencies]
+wry = { version = "0.53", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Media"] }
+png = "0.17"
+tokio = { version = "1", features = ["time"] }
+
+# Keep the CPU renderer fast in the Windows development build.
+[profile.dev.package.tiny-skia]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.iced_tiny_skia]
+opt-level = 3
+
+[profile.dev.package.iced_graphics]
+opt-level = 3
+
+[profile.dev.package.cosmic-text]
+opt-level = 3
+
+[profile.dev.package.softbuffer]
+opt-level = 3

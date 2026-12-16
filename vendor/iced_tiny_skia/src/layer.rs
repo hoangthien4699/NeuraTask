@@ -225,16 +225,18 @@ impl Layer {
             |item| match item {
                 Item::Live(primitive) => vec![primitive.visible_bounds()],
                 Item::Group(primitives, group_bounds, transformation) => {
+                    // Clip and primitive bounds must both be in window coordinates.
+                    let clip = *group_bounds * *transformation;
                     primitives
                         .as_slice()
                         .iter()
                         .map(Primitive::visible_bounds)
                         .map(|bounds| bounds * *transformation)
-                        .filter_map(|bounds| bounds.intersection(group_bounds))
+                        .filter_map(|bounds| bounds.intersection(&clip))
                         .collect()
                 }
-                Item::Cached(_, bounds, _) => {
-                    vec![*bounds]
+                Item::Cached(_, bounds, transformation) => {
+                    vec![*bounds * *transformation]
                 }
             },
             |primitive_a, primitive_b| match (primitive_a, primitive_b) {

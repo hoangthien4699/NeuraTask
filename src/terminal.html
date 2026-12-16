@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<style>
+/*CSS*/
+* { box-sizing: border-box }
+body { margin:0; background:#101829; color:#d4e1f4; height:100vh; display:flex; flex-direction:column; border:1px solid #304059; font:13px "Segoe UI",sans-serif }
+body:focus-within { border-color:#31c5cb }
+header { background:#19253b; display:flex; align-items:center; gap:6px; padding:6px 12px; height:38px }
+strong { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+header::before { content:""; background:#75839b; border-radius:50%; width:7px; height:7px; margin-right:5px }
+body:focus-within header::before { background:#49e2b3 }
+button { background:transparent; border:0; color:inherit; padding:4px 7px; border-radius:4px; cursor:pointer }
+button:hover { background:#304765 }
+main { flex:1; min-height:0; padding:10px 2px 4px 12px }
+footer { font-size:12px; padding:4px 12px 7px; color:#99afcc; white-space:nowrap; overflow:hidden }
+#size { float:right }
+</style>
+<header><strong></strong><button title="Giảm cỡ chữ" id="minus">−</button><button title="Cỡ mặc định" id="reset">14</button><button title="Tăng cỡ chữ" id="plus">+</button><button id="end">Cuối ↓</button></header>
+<main></main>
+<footer><span id="size"></span>Ctrl+C sao chép vùng chọn hoặc ngắt · Ctrl+V dán</footer>
+<script>
+window.onerror = (message, url, line) => window.ipc.postMessage('error ' + line + ' ' + message);
+/*XTERM*/
+</script>
+<script>
+/*FIT*/
+</script>
+<script>
+document.querySelector('strong').textContent = /*TITLE*/;
+const term = new Terminal({
+  fontFamily: 'Consolas, "Courier New", monospace', fontSize:14, lineHeight:1.16,
+  cursorBlink:true, scrollback:10000, allowProposedApi:false,
+  theme:{background:'#101829', foreground:'#e3ebf7', cursor:'#5be2dc',
+         selectionBackground:'#375581', green:'#54d9a9', blue:'#73aaff', red:'#ff838e'}
+});
+const fit = new FitAddon.FitAddon();
+term.loadAddon(fit);
+const main = document.querySelector('main');
+term.open(main);
+function receive(data) { term.write(Uint8Array.from(atob(data), c => c.charCodeAt(0))); }
+term.onData(data => window.ipc.postMessage('I' + data));
+function resize() {
+  if (!main.clientHeight || !main.clientWidth) return;
+  fit.fit();
+  document.getElementById('size').textContent = term.cols + ' × ' + term.rows;
+  window.ipc.postMessage('R' + JSON.stringify([term.rows,term.cols]));
+}
+function zoom(delta) {
+  term.options.fontSize = delta ? Math.min(32,Math.max(9,term.options.fontSize+delta)) : 14;
+  document.getElementById('reset').textContent = term.options.fontSize;
+  resize();
+  term.focus();
+}
+document.getElementById('minus').onclick = () => zoom(-1);
+document.getElementById('plus').onclick = () => zoom(1);
+document.getElementById('reset').onclick = () => zoom(0);
+document.getElementById('end').onclick = () => { term.scrollToBottom(); term.focus(); };
+term.attachCustomKeyEventHandler(e => {
+  if (!e.ctrlKey || e.altKey) return true;
+  const key = e.key.toLowerCase();
+  if (key === 'v' || (key === 'c' && term.hasSelection())) return false;
+  if (['+','=','-','0'].includes(key)) {
+    e.preventDefault();
+    if (e.type === 'keydown') zoom(key === '0' ? 0 : key === '-' ? -1 : 1);
+    return false;
+  }
+  return true;
+});
+/*CHECK*/
+new ResizeObserver(resize).observe(main);
+resize();
+term.focus();
+</script>
+</html>

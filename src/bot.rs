@@ -45,6 +45,8 @@ pub struct Bot {
     accent: Color,
     icon: bool,
     logo: bool,
+    #[cfg(windows)]
+    floating: bool,
     follow: bool,
 }
 pub fn avatar(
@@ -54,12 +56,24 @@ pub fn avatar(
     accent: Color,
     height: f32,
 ) -> Element<'static, Msg> {
+    draw_avatar(t, follow, busy, accent, height, false)
+}
+
+pub fn floating(t: f32, follow: bool, busy: bool, accent: Color) -> Element<'static, Msg> {
+    draw_avatar(t, follow, busy, accent, 94., true)
+}
+
+fn draw_avatar(
+    t: f32, follow: bool, busy: bool, accent: Color, height: f32, _floating: bool,
+) -> Element<'static, Msg> {
     canvas(Bot {
+        #[cfg(windows)]
+        floating: _floating,
         t,
         busy,
         accent,
         icon: false,
-        logo: height < 50.,
+        logo: height < 50. && !cfg!(windows),
         follow,
     })
     .width(if height < 50. {
@@ -73,6 +87,8 @@ pub fn avatar(
 #[cfg(all(test, not(feature = "gpu")))]
 pub fn dock_icon() -> Element<'static, Msg> {
     canvas(Bot {
+        #[cfg(windows)]
+        floating: false,
         icon: true,
         logo: false,
         follow: false,
@@ -197,6 +213,11 @@ impl canvas::Program<Msg> for Bot {
             } else {
                 1.12
             };
+            // Let the surrounding mouse area initiate dragging the floating pet.
+            #[cfg(windows)]
+            if self.floating {
+                return (canvas::event::Status::Ignored, None);
+            }
             return (canvas::event::Status::Captured, None);
         }
         (canvas::event::Status::Ignored, None)
@@ -214,6 +235,13 @@ impl canvas::Program<Msg> for Bot {
         }
         let mut f = Frame::new(r, b.size());
         let t = self.t.max(0.) * TAU / 4.;
+        // A small floating pet needs a wider silhouette change than the full-size cat.
+        #[cfg(windows)]
+        let energy = if !self.follow { 0. } else if self.floating { 1. } else { 0.48 };
+        #[cfg(not(windows))]
+        let energy = 0_f32;
+        let hover = (2. * t).sin();
+        let wave = ((t - 1.55).cos().max(0.)).powi(3) * energy;
         let glow = self.accent;
         f.translate(Vector::new(b.width * 0.5, b.height * 0.5));
         if self.logo {
@@ -232,7 +260,11 @@ impl canvas::Program<Msg> for Bot {
             .unwrap_or_default();
         pose.advance(self.t, target);
         state.set(pose);
-        let look = pose.gaze;
+        let mut look = pose.gaze;
+        if cursor.position().is_none() {
+            look.0 += 5. * energy * (t + 0.3).sin();
+            look.1 += 2.5 * energy * (2. * t - 0.5).cos();
+        }
         let big = b.height > 140. || self.icon;
         if self.icon {
             f.scale(b.height / 173.);
@@ -275,17 +307,22 @@ impl canvas::Program<Msg> for Bot {
                         f,
                         0.,
                         0.,
-                        53. - i as f32 * 6. + 3. * t.sin(),
+                        53. - i as f32 * 6. + 3. * t.sin() + 10. * energy * hover,
                         glow.scale_alpha(0.055),
                     );
                 }
             });
-            f.translate(Vector::new(0., 4. * t.sin()));
+            f.translate(Vector::new(
+                9. * energy * t.sin(),
+                4. * t.sin() + energy * (10. * hover + 4.),
+            ));
+            f.rotate(0.065 * energy * (t - 0.3).sin());
             // Flexible tail and status light.
-            let tip = P::new(83. + 6. * t.cos(), 32. + 9. * t.sin());
+            let wag = (3. * t - 0.5).sin() * energy;
+            let tip = P::new(83. + 6. * t.cos() + 14. * wag, 32. + 9. * t.sin() - 24. * wag);
             let tail = Path::new(|p| {
                 p.move_to(P::new(22., 62.));
-                p.bezier_curve_to(P::new(48., 87.), P::new(78., 75.), tip)
+                p.bezier_curve_to(P::new(48., 87.), P::new(78. + 24. * wag, 75. - 12. * wag), tip)
             });
             f.stroke(
                 &tail,
@@ -300,7 +337,7 @@ impl canvas::Program<Msg> for Bot {
             dot(&mut f, tip.x - 2., tip.y - 2., 2., white);
             for s in [-1., 1.] {
                 f.with_save(|f| {
-                    f.translate(Vector::new(25. * s, 74. + s * 2. * t.sin()));
+                    f.translate(Vector::new(25. * s, 74. + s * (2. * t.sin() + 6. * energy * (2. * t - 0.6).sin())));
                     f.rotate(-s * 0.18);
                     f.fill(
                         &rect(-15., -9., 30., 21., 10.),
@@ -320,8 +357,18 @@ impl canvas::Program<Msg> for Bot {
             trademark(&mut f, 0., 50., 20., big);
             for s in [-1., 1.] {
                 f.with_save(|f| {
-                    f.translate(Vector::new(s * 47., 43. + s * 3. * t.cos()));
-                    f.rotate(s * (0.5 + 0.16 * t.sin()));
+                    if energy > 0. {
+                        // Rotate the arm around its shoulder, including during the wave.
+                        let lift = if s < 0. { wave } else { 0. };
+                        let angle = 0.65 + 0.28 * (2. * t).cos()
+                            + lift * (1.45 + 0.42 * (9. * t).sin());
+                        f.translate(Vector::new(s * 38., 39. + s * 3. * t.cos()));
+                        f.rotate(-s * angle);
+                        f.translate(Vector::new(0., 11.));
+                    } else {
+                        f.translate(Vector::new(s * 47., 43. + s * 3. * t.cos()));
+                        f.rotate(s * (0.5 + 0.16 * t.sin()));
+                    }
                     f.fill(
                         &rect(-11., -20., 22., 40., 11.),
                         grad(-18., 20., 0x0a97cc, 0x05638e),
@@ -334,12 +381,12 @@ impl canvas::Program<Msg> for Bot {
                 })
             }
             f.translate(Vector::new(0., -23.));
-            f.rotate(0.045 * t.cos() + look.0 * 0.009);
+            f.rotate(0.045 * t.cos() + look.0 * 0.009 + energy * 0.14 * (t + 0.4).cos());
         }
         for s in [-1., 1.] {
             f.with_save(|f| {
                 f.translate(Vector::new(s * 44., -34.));
-                f.rotate(s * (0.34 + 0.10 * (t * 2. + s).sin()));
+                f.rotate(s * (0.34 + 0.10 * (t * 2. + s).sin() + energy * 0.16 * (4. * t + s).sin()));
                 let ear = Path::new(|p| {
                     p.move_to(P::new(-26., 9.));
                     p.line_to(P::new(-10., -37.));
@@ -389,7 +436,8 @@ impl canvas::Program<Msg> for Bot {
         let joy = (pose.joy / 0.18)
             .min((1.12 - pose.joy) / 0.12)
             .clamp(0., 1.);
-        let blink = ((t - 4.65).abs() * 5.).min(1.);
+        let joy = joy.max((wave * 1.6).min(1.));
+        let blink = ((t - 4.65).abs() * (5. - 2. * energy)).min(1.);
         for s in [-1., 1.] {
             let x = s * 24. + look.0;
             let y = 5. + look.1;

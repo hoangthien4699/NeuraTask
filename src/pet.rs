@@ -6,6 +6,7 @@ const BUBBLE_DURATION: Duration = Duration::from_secs(6);
 pub enum Change {
     New,
     AssignedAgain,
+    Analyzed { revision: u64, question: Option<String> },
     Status(String),
     Details,
     Reply,
@@ -35,6 +36,8 @@ impl Alert {
 
     pub fn message(&self) -> String {
         match &self.change {
+            Change::Analyzed { question: None, .. } => "Đã phân tích xong · Sẵn sàng thực thi".into(),
+            Change::Analyzed { question: Some(q), .. } => format!("Đã phân tích xong · Cần bổ sung · {q}"),
             Change::New => "Task mới được giao".into(),
             Change::AssignedAgain => "Có lại trong danh sách".into(),
             Change::Status(status) => format!("Đã chuyển sang {status}"),
@@ -48,6 +51,8 @@ impl Alert {
 
 #[derive(Default)]
 pub struct Pet {
+    #[cfg(windows)]
+    pub drag: Option<drag::Drag>,
     pub activity: Option<std::time::Instant>,
     pub main: Option<window::Id>,
     pub floating: Option<window::Id>,
@@ -55,6 +60,7 @@ pub struct Pet {
     pub expanded: bool,
     last_key: u64,
     bubble: Option<(u64, Instant)>,
+    results: std::collections::VecDeque<u64>,
 }
 impl Pet {
     pub fn add_alerts(&mut self, mut alerts: Vec<Alert>) -> usize {
@@ -73,6 +79,7 @@ impl Pet {
 
     pub fn clear_alerts(&mut self) {
         self.alerts.clear();
+        self.results.clear();
         self.bubble = None;
     }
 
@@ -83,7 +90,7 @@ impl Pet {
             .map(|alert| (alert.key, at + BUBBLE_DURATION));
     }
 
-    fn visible_bubble(&self) -> Option<&Alert> {
+    pub fn visible_bubble(&self) -> Option<&Alert> {
         let (key, _) = self.bubble?;
         self.alerts.iter().find(|alert| alert.key == key)
     }
@@ -97,6 +104,12 @@ impl Pet {
     pub fn expire_bubble(&mut self, at: Instant) {
         if self.bubble.is_some_and(|(_, deadline)| at >= deadline) {
             self.bubble = None;
+        }
+        while self.bubble.is_none() {
+            let Some(key) = self.results.pop_front() else { break };
+            if self.alerts.iter().any(|a| a.key == key) {
+                self.bubble = Some((key, at + Duration::from_secs(12)));
+            }
         }
     }
 
@@ -172,12 +185,70 @@ impl Pet {
         self.add_alerts(changes.into_iter().map(|(_, alert)| alert).collect())
     }
 
+    // Compare completed worker snapshots, not the lightweight ClickUp watcher.
+    pub fn analysis_results(&mut self, old: &Data, new: &Data, busy: bool) -> usize {
+        if old.team != new.team || old.me != new.me {
+            self.clear_alerts();
+        }
+        let previous: HashMap<_, _> = old.jobs.iter().map(|j| (&j.id, j.analysis_revision)).collect();
+        let current: HashMap<_, _> = new.jobs.iter().map(|j| (&j.id, j)).collect();
+        self.alerts.retain(|alert| match &alert.change {
+            Change::Analyzed { revision, question } => current.get(&alert.id).is_some_and(|j| {
+                j.revision == *revision && j.start == 0 && j.listed_on_clickup()
+                    && !j.inactive && j.error.is_empty()
+                    && j.phase == if question.is_some() { Info } else { Ready }
+            }),
+            _ => true,
+        });
+        if self.visible_bubble().is_none() {
+            self.bubble = None;
+        }
+        if busy {
+            return 0;
+        }
+        let mut results = Vec::new();
+        for j in &new.jobs {
+            if j.analysis_revision != Some(j.revision)
+                || previous.get(&j.id) == Some(&j.analysis_revision)
+                || j.start != 0 || j.inactive || !j.listed_on_clickup()
+                || !j.error.is_empty() || !matches!(j.phase, Ready | Info)
+                || !new.projects.iter().any(|p| p.id == j.list)
+            {
+                continue;
+            }
+            let question = (j.phase == Info).then(|| {
+                crate::report::brief(j).lines()
+                    .find(|line| line.contains('?'))
+                    .map(|line| line.trim().trim_start_matches("1. ").to_owned())
+                    .unwrap_or_else(|| "Mở báo cáo để xem thông tin cần bổ sung.".into())
+            });
+            results.push(Alert::new(
+                j.id.clone(),
+                Change::Analyzed { revision: j.revision, question },
+                j.title.clone(),
+                group_title(j, new),
+            ));
+        }
+        let count = self.add_alerts(results);
+        self.results.extend(self.alerts.iter().take(count).map(|a| a.key));
+        count
+    }
+
     pub fn announce(&mut self, count: usize) {
         if count == 0 {
             return;
         }
+        let analysis = matches!(self.alerts.first().map(|a| &a.change), Some(Change::Analyzed { .. }));
+        if analysis {
+            if !matches!(self.visible_bubble().map(|a| &a.change), Some(Change::Analyzed { .. })) {
+                self.bubble = None;
+            }
+            self.expire_bubble(Instant::now());
+        }
         if self.floating.is_some() {
-            self.show_bubble(Instant::now());
+            if !analysis && !matches!(self.visible_bubble().map(|a| &a.change), Some(Change::Analyzed { .. })) {
+                self.show_bubble(Instant::now());
+            }
             #[cfg(target_os = "macos")]
             if !cfg!(test) {
                 unsafe { ths_notice_chime() };
@@ -232,10 +303,21 @@ impl Pet {
         self.add_alerts(replies)
     }
 }
+#[cfg(windows)]
+fn app_icon() -> window::Icon {
+    let mut reader = png::Decoder::new(&include_bytes!("../assets/NeuraTask.png")[..])
+        .read_info().expect("NeuraTask icon");
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut pixels).expect("NeuraTask PNG");
+    window::icon::from_rgba(pixels, info.width, info.height).expect("RGBA icon")
+}
+
 pub fn start() -> (App, Task<Msg>) {
     let (mut a, init_task) = init();
     let open_pet = std::env::args().any(|arg| arg == "--pet");
     let (id, opened) = window::open(window::Settings {
+        #[cfg(windows)]
+        icon: Some(app_icon()),
         size: iced::Size::new(1160., 790.),
         min_size: Some(iced::Size::new(840., 600.)),
         ..Default::default()
@@ -258,6 +340,8 @@ pub fn restore(a: &mut App) -> Task<Msg> {
         return Task::none();
     };
     a.pet.bubble = None;
+    #[cfg(windows)]
+    { a.pet.drag = None; }
     #[cfg(target_os = "macos")]
     unsafe {
         ths_pet_drag(std::ptr::null_mut())
@@ -275,6 +359,8 @@ pub fn shrink(a: &mut App) -> Task<Msg> {
         return Task::none();
     }
     let (id, task) = window::open(window::Settings {
+        #[cfg(windows)]
+        icon: Some(app_icon()),
         size: iced::Size::new(248., 192.),
         transparent: true,
         decorations: false,
@@ -330,34 +416,109 @@ pub fn notice(alert: &Alert, compact: bool) -> Element<'_, Msg> {
     .on_press(Msg::PetRead(alert.id.clone(), Some(alert.key)))
     .into()
 }
+pub fn quick_action(a: &App, alert: &Alert) -> Option<Action> {
+    let Change::Analyzed { revision, question: None } = &alert.change else { return None };
+    if a.busy || a.benchmark || a.terminal.is_some() || a.editing_agents.is_some()
+        || a.parked.iter().any(|t| !t.ended && t.id == alert.id)
+    {
+        return None;
+    }
+    let j = a.data.jobs.iter().find(|j| j.id == alert.id)?;
+    if j.phase != Ready || j.revision != *revision || j.analysis_revision != Some(*revision)
+        || j.start != 0 || j.inactive || !j.listed_on_clickup() || !j.pending.is_empty()
+        || !j.error.is_empty() || !a.data.projects.iter().any(|p| p.id == j.list)
+        || a.notes.get(&j.id).is_some_and(|note| note.text().trim() != j.note.trim())
+    {
+        return None;
+    }
+    Some(Action::Act(j.id.clone(), *revision, String::new(), 0,
+        a.options.get(&j.id).cloned().unwrap_or_default()))
+}
+
+pub fn result_card(a: &App, alert: &Alert, small: bool, dismiss: bool) -> Element<'static, Msg> {
+    let Change::Analyzed { question, .. } = &alert.change else { unreachable!() };
+    let ready = question.is_none();
+    let accent = if ready { style::accent(Done) } else { style::AMBER };
+    let open = Msg::PetRead(alert.id.clone(), Some(alert.key));
+    let mut header = row![
+        text(if small { format!("Đã phân tích · {}", excerpt(&alert.id, 12)) } else { format!("Đã phân tích xong · {}", excerpt(&alert.id, 16)) })
+            .size(if small { 12 } else { 14 }).color(accent).font(BOLD).width(Fill)
+    ].align_y(iced::Center);
+    if dismiss {
+        header = header.push(button(text("×").size(16)).padding([0, 6])
+            .style(style::ghost).on_press(Msg::DismissPetNotice(alert.key)));
+    } else {
+        header = header.push(text(excerpt(&alert.project, 45)).size(13).color(SUB));
+    }
+    let name = if small { excerpt(&alert.title, 22) } else { alert.title.clone() };
+    let mut card = column![
+        header,
+        button(text(name).font(BOLD).size(if small { 13 } else { 16 }).color(FG)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
+            .width(Fill).padding(0).style(button::text).on_press(open.clone()),
+    ].spacing(if small { 2 } else { 7 });
+    if let Some(q) = question {
+        let detail = if small { format!("Cần bổ sung · {}", excerpt(q, 42)) }
+            else { format!("Chưa thể thực thi · Cần bổ sung thông tin\n{q}") };
+        card = card.push(button(text(detail).size(if small { 12 } else { 14 }).color(accent)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
+            .width(Fill).padding(0).style(button::text).on_press(open.clone()));
+    }
+    let mut actions = row![].spacing(8).align_y(iced::Center);
+    if !small {
+        actions = actions.push(button(if ready { "Xem task" } else { "Mở task để bổ sung" })
+            .style(style::ghost).padding([6, 10]).on_press(open));
+    }
+    if ready {
+        actions = actions.push(horizontal_space()).push(
+            button(text("Thực thi nhanh").size(if small { 13 } else { 14 }).font(BOLD))
+                .style(style::main_button).padding([5, 10])
+                .on_press_maybe(quick_action(a, alert).map(|_| Msg::QuickRun(alert.key))));
+        if small {
+            actions = row![text("Sẵn sàng").size(12).color(accent), actions].align_y(iced::Center);
+        } else {
+            card = card.push(text("Sẵn sàng thực thi").size(14).color(accent));
+        }
+    }
+    if !small || ready {
+        card = card.push(actions);
+    }
+    container(card).padding(if small { 7 } else { 14 }).width(Fill).style(style::panel).into()
+}
+
 pub fn compact(a: &App) -> Element<'_, Msg> {
-    let pet = mouse_area(bot::avatar(
+    let pet = mouse_area(bot::floating(
         a.t,
         a.motion,
         a.busy,
         if a.failure { ROSE } else { CYAN },
-        94.,
-    ))
-    .on_release(Msg::Restore)
-    .interaction(iced::mouse::Interaction::Pointer);
+    ));
+    #[cfg(windows)]
+    let pet = pet.on_press(Msg::PetPress(true)).interaction(iced::mouse::Interaction::Grab);
+    #[cfg(not(windows))]
+    let pet = pet.on_release(Msg::Restore).interaction(iced::mouse::Interaction::Pointer);
     let mut body = column![].align_x(iced::Center).width(Fill);
     if let Some(alert) = a.pet.visible_bubble() {
-        body = body.push(
-            container(
-                row![
-                    notice(alert, true),
-                    button(text("×").size(19).center().width(Fill))
-                        .width(28)
-                        .padding(0)
-                        .style(style::ghost)
-                        .on_press(Msg::DismissPetNotice(alert.key))
-                ]
-                .padding(iced::Padding::new(0.).right(8.))
-                .align_y(iced::Center),
-            )
-            .width(Fill)
-            .style(style::panel),
-        );
+        if matches!(alert.change, Change::Analyzed { .. }) {
+            body = body.push(result_card(a, alert, true, true));
+        } else {
+            body = body.push(
+                container(
+                    row![
+                        notice(alert, true),
+                        button(text("×").size(19).center().width(Fill))
+                            .width(28)
+                            .padding(0)
+                            .style(style::ghost)
+                            .on_press(Msg::DismissPetNotice(alert.key))
+                    ]
+                    .padding(iced::Padding::new(0.).right(8.))
+                    .align_y(iced::Center),
+                )
+                .width(Fill)
+                .style(style::panel),
+            );
+        }
     }
     let handle = mouse_area(
         container(
@@ -369,7 +530,9 @@ pub fn compact(a: &App) -> Element<'_, Msg> {
         .style(style::panel)
         .padding([6, 9]),
     );
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let handle = handle.on_press(Msg::PetPress(false));
+    #[cfg(not(any(windows, target_os = "macos")))]
     let handle = handle.on_press(Msg::DragPet);
     let handle = handle.interaction(iced::mouse::Interaction::Grab);
     let badge = button(text(a.pet.alerts.len()).size(15).font(BOLD).color(CYAN))
@@ -378,7 +541,7 @@ pub fn compact(a: &App) -> Element<'_, Msg> {
         .on_press(Msg::PetInbox);
     let controls: Element<'_, Msg> = if a.pet.alerts.is_empty() {
         handle.into()
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(any(windows, target_os = "macos")) {
         badge.into()
     } else {
         column![badge, handle]
@@ -406,7 +569,9 @@ pub fn opened(a: &App, id: window::Id) -> Task<Msg> {
             Msg::Stay
         }),
     ]);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return Task::batch([hide, drag::restore_position(id)]);
+    #[cfg(not(any(windows, target_os = "macos")))]
     hide
 }
 
@@ -449,3 +614,7 @@ pub fn take_selection() -> Option<String> {
     }
     String::from_utf8(bytes.get(..count)?.to_vec()).ok()
 }
+
+#[cfg(windows)]
+#[path = "windows_pet.rs"]
+pub mod drag;

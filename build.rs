@@ -17,6 +17,22 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=assets/NeuraTask.ico");
+        println!("cargo:rerun-if-changed=assets/NeuraTask.rc");
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+        let resource = out.join(if msvc { "icon.res" } else { "icon.o" });
+        let status = if msvc {
+            Command::new("rc.exe").arg("/fo").arg(&resource).arg("assets/NeuraTask.rc").status()
+        } else {
+            Command::new("windres").args(["-i", "assets/NeuraTask.rc", "-O", "coff", "-o"])
+                .arg(&resource).status()
+        };
+        assert!(status.expect("Windows resource compiler required").success());
+        println!("cargo:rustc-link-arg={}", resource.display());
+        return;
+    }
     println!("cargo:rerun-if-changed=vendor/SwiftTerm");
     println!("cargo:rerun-if-changed=native/TerminalHost.swift");
     println!("cargo:rerun-if-changed=native/TaskNotifications.swift");

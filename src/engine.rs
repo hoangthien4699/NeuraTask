@@ -58,6 +58,12 @@ pub fn load(c: &Connection) -> Result<Data> {
         p.done.clear();
     }
     for j in &mut data.jobs {
+        if j.start == 0 && j.phase == Ready && !j.business_rules_checked
+            && (!j.analysis_session.is_empty() || data.projects.iter().any(|p| p.id == j.list && p.ai))
+        {
+            j.step(Info);
+            j.report.insert_str(0, "### Cần phân tích lại với Claude để kiểm tra căn cứ nghiệp vụ\n\n");
+        }
         if j.start != 0
             || j.phase != Link
             || !j
@@ -104,6 +110,15 @@ fn branch(repo: &str) -> Result<String> {
     Ok(name)
 }
 pub fn default_cli() -> String {
+    #[cfg(windows)]
+    {
+        let home = dirs::home_dir().map(|p| p.join(".local/bin"));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(exe) = home.into_iter().chain(std::env::split_paths(&path))
+            .filter(|p| p.is_absolute()).map(|p| p.join("claude.exe")).find(|p| p.is_file()) {
+            return exe.display().to_string();
+        }
+    }
     let mut paths = vec![
         PathBuf::from("/opt/homebrew/bin/claude"),
         PathBuf::from("/usr/local/bin/claude"),
@@ -148,7 +163,7 @@ fn next_check(p: &Project, after: usize) -> Phase {
     let claude = Path::new(&p.agent).file_stem().and_then(|s| s.to_str()) == Some("claude");
     if claude && after < REVIEW && p.agents.review {
         Audit
-    } else if claude && after < QA && p.agents.qa {
+    } else if after < QA && ((claude && p.agents.qa) || p.agent_tests()) {
         Check
     } else if !p.roles.is_empty() {
         Roles
@@ -156,11 +171,82 @@ fn next_check(p: &Project, after: usize) -> Phase {
         Review
     }
 }
+const QA_SCOPE: &str = "Inspect the task acceptance criteria, Git diff and relevant new files. Run only focused tests for the changed behavior, including directly affected callers and edge cases. Never run a project-wide suite or unrelated flows, even if a guide recommends it. Use targeted commands or filters. If focused verification cannot run, return passed=false and explain why. Report the scope, commands and observed results in message. Never infer success from code inspection. Do not edit sources, access credentials or contact production.";
+
+fn qa_evidence(p: &Project, v: &V) -> Result<(String, Vec<String>)> {
+    let mut summary = String::new();
+    let mut passed = Vec::new();
+    if p.pending_roles.is_empty() && v.get("role_results").is_none() {
+        return Ok((summary, passed));
+    }
+    let results = v["role_results"].as_array().context("Thiếu kết quả kiểm thử")?;
+    ensure!(results.len() == p.pending_roles.len(), "Số vai trò trong báo cáo không khớp");
+    for role in &p.pending_roles {
+        let mut rows = results.iter()
+            .filter(|r| r["role"].as_str() == Some(role.as_str()));
+        let row = rows.next().context(format!("Thiếu kết quả cho vai trò {role}"))?;
+        let evidence = row["evidence"].as_str().unwrap_or("").trim();
+        ensure!(rows.next().is_none() && !evidence.is_empty(),
+            "Chưa xác nhận kiểm thử thành công cho vai trò {role}");
+        if row["applicable"] == false && row["passed"] == false {
+            summary.push_str(&format!("\n• {role} — Ngoài phạm vi: {evidence}"));
+            continue;
+        }
+        ensure!((row.get("applicable").is_none() || row["applicable"] == true) && row["passed"] == true,
+            "Chưa đạt kiểm thử cho vai trò {role}");
+        passed.push(role.clone());
+        summary.push_str(&format!("\n• {role} — {evidence}"));
+    }
+    Ok((summary, passed))
+}
+
+#[test]
+fn agent_role_tests_require_complete_results() {
+    let mut p = Project::default();
+    p.agent = "claude.exe".into();
+    p.agents.qa = false;
+    p.agents.review = false;
+    assert_eq!(next_check(&p, CODE), Review);
+    p.test_guide = "docs/testing.md".into();
+    assert_eq!(next_check(&p, CODE), Check);
+    p.test_guide.clear();
+    p.register_role("QA".into());
+    p.register_role("Manager".into());
+    assert_eq!(next_check(&p, CODE), Check);
+    p.agents.review = true;
+    assert_eq!(next_check(&p, CODE), Audit);
+    assert_eq!(next_check(&p, REVIEW), Check);
+    assert_eq!(next_check(&p, QA), Review);
+    let mut v = json!({"passed":true,"role_results":[
+        {"role":"QA","passed":true,"evidence":"test orders: read only"},
+        {"role":"Manager","passed":true,"evidence":"test orders: approved"}
+    ]});
+    assert!(qa_evidence(&p, &v).unwrap().0.contains("approved"));
+    let mut focused = v.clone();
+    focused["role_results"][1] = json!({"role":"Manager","applicable":false,"passed":false,"evidence":"Only QA dashboard changed"});
+    let (details, passed) = qa_evidence(&p, &focused).unwrap();
+    assert_eq!(passed, ["QA"]);
+    assert!(details.contains("Ngoài phạm vi"));
+    focused["role_results"][1]["evidence"] = json!("");
+    assert!(qa_evidence(&p, &focused).is_err());
+    v["role_results"][1]["passed"] = json!(false);
+    assert!(qa_evidence(&p, &v).is_err());
+    v["role_results"][1]["passed"] = json!(true);
+    v["role_results"][1]["evidence"] = json!(" ");
+    assert!(qa_evidence(&p, &v).is_err());
+    v["role_results"][1] = v["role_results"][0].clone();
+    assert!(qa_evidence(&p, &v).is_err());
+    assert!(qa_evidence(&p, &json!({"passed":true})).is_err());
+    p.runner = "test.exe".into();
+    p.roles.append(&mut p.pending_roles);
+    assert_eq!(next_check(&p, REVIEW), Roles);
+}
+
 fn independent(j: &mut Job, p: &Project, dir: &Path, stage: usize) -> Result<()> {
     let instruction = if stage == REVIEW {
         "Independently review the changes against the task, including untracked code. Do not edit files. Fail if issues remain or evidence is missing."
     } else {
-        "Independently run relevant project tests. Do not edit sources. State commands and results. Fail if tests cannot run, fail, or requirements are unmet."
+        QA_SCOPE
     };
     let mut patch = String::new();
     if stage == REVIEW {
@@ -173,6 +259,13 @@ fn independent(j: &mut Job, p: &Project, dir: &Path, stage: usize) -> Result<()>
         }
     }
     let input = json!({"patch":patch,"instruction":instruction,"task":j.title,"description":j.desc,"notes":j.note,"analysis":j.report,"branch":p.branch,"changes":git(dir,&["status","--short"])?,"diff":git(dir,&["diff","--stat","HEAD","--"])?,"previous":j.output});
+    let mut input = input;
+    if stage == QA && p.agent_tests() {
+        safe_context(&p.test_guide)?;
+        input["test_guide"] = json!(p.test_guide);
+        input["roles"] = json!(p.pending_roles);
+        input["instruction"] = json!(format!("{QA_SCOPE} Use the guide and repo documentation to identify affected roles. Run tests only for those roles using project fixtures. Return one role_results entry per listed role. For unrelated roles set applicable=false, passed=false and explain why in evidence. For affected roles set applicable=true and report passed and evidence (command and observed result). Missing login or environment is a failure, never an exclusion. Overall passed requires actual focused tests to run and pass, even when no roles apply."));
+    }
     let v = invoke(j, p, dir, input, stage)?;
     let report = id(&v["message"]);
     ensure!(
@@ -186,6 +279,19 @@ fn independent(j: &mut Job, p: &Project, dir: &Path, stage: usize) -> Result<()>
         report
     );
     if v["passed"] == true {
+        if stage == QA && p.agent_tests() {
+            match qa_evidence(p, &v) {
+                Ok((details, passed)) => {
+                    j.output += &details;
+                    j.passed = passed;
+                }
+                Err(e) => {
+                    j.output += &format!("\n{e}");
+                    j.step(Tech);
+                    return Ok(());
+                }
+            }
+        }
         j.step(next_check(p, stage));
     } else {
         j.step(Tech);
@@ -425,22 +531,15 @@ pub fn handle(
                 .iter_mut()
                 .find(|p| p.id == key)
                 .context("Lưu liên kết trước")?;
-            ensure!(
-                Path::new(&p.runner).is_absolute()
-                    && Path::new(&p.runner).is_file()
-                    && !Path::new(&p.runner)
-                        .canonicalize()?
-                        .starts_with(Path::new(&p.repo).canonicalize()?),
-                "Cần bộ test tin cậy ngoài repo"
-            );
-            ensure!(
-                p.runner_hash == crate::roles::fingerprint(&p.runner)?,
-                "Bộ test đã thay đổi. Kiểm tra và lưu liên kết trước."
-            );
-            crate::roles::store(p, &role, &user, &pass)?;
-            if !p.roles.contains(&role) {
-                p.roles.push(role)
+            if !p.runner.is_empty() {
+                p.validate()?;
+                ensure!(
+                    p.runner_hash == crate::roles::fingerprint(&p.runner)?,
+                    "Bộ test đã thay đổi. Kiểm tra và lưu liên kết trước."
+                );
             }
+            crate::roles::store(p, &role, &user, &pass)?;
+            p.register_role(role);
         }
         Action::Forget(key, role) => {
             ensure!(
@@ -456,6 +555,7 @@ pub fn handle(
                 .context("Chưa liên kết")?;
             crate::roles::forget(p, &role)?;
             p.roles.retain(|r| r != &role);
+            p.pending_roles.retain(|r| r != &role);
         }
         Action::Revise(key, rev) => {
             let j = d
@@ -515,15 +615,20 @@ pub fn handle(
             }
         }
         Action::Link(mut p) => {
-            p.roles = d
+            (p.roles, p.pending_roles) = d
                 .projects
                 .iter()
                 .find(|x| x.id == p.id)
-                .map(|x| x.roles.clone())
+                .map(|x| (x.roles.clone(), x.pending_roles.clone()))
                 .unwrap_or_default();
+            if p.runner.is_empty() {
+                p.pending_roles.append(&mut p.roles);
+                p.runner_hash.clear();
+            }
             p.validate()?;
             if !p.runner.is_empty() {
                 p.runner_hash = crate::roles::fingerprint(&p.runner)?;
+                p.roles.append(&mut p.pending_roles);
             }
             p.branch = branch(&p.repo)?;
             p.md.clear();
@@ -553,7 +658,7 @@ pub fn handle(
             ensure!(
                 !d.projects
                     .iter()
-                    .any(|p| p.id == key && !p.roles.is_empty()),
+                    .any(|p| p.id == key && (!p.roles.is_empty() || !p.pending_roles.is_empty())),
                 "Xóa các tài khoản test trước khi gỡ liên kết"
             );
             d.projects.retain(|x| x.id != key);
@@ -764,7 +869,7 @@ pub fn handle(
                 }
                 Review => j.finish()?,
                 Question if !s.trim().is_empty() && j.pending.is_empty() => {
-                    j.answer = format!("Người dùng tự trả lời trên TaskBot:\n{}", s.trim());
+                    j.answer = format!("Người dùng tự trả lời trên NeuraTask:\n{}", s.trim());
                     j.verified_reply = false;
                     j.step(Run)
                 }
@@ -1029,14 +1134,23 @@ fn invoke_files(
                 },
             ]);
         }
-        let schema = if checking {
+        let schema = if stage == QA && p.agent_tests() {
+            json!({"type":"object","properties":{
+                "passed":{"type":"boolean"},"message":{"type":"string"},
+                "role_results":{"type":"array","items":{"type":"object","properties":{
+                    "role":{"type":"string"},"applicable":{"type":"boolean"},"passed":{"type":"boolean"},"evidence":{"type":"string"}
+                },"required":["role","applicable","passed","evidence"]}}
+            },"required":["passed","message","role_results"]})
+        } else if checking {
             json!({"type":"object","properties":{"passed":{"type":"boolean"},"message":{"type":"string"}},"required":["passed","message"]})
         } else if building {
             json!({"type":"object","properties":{"status":{"type":"string","enum":["built","error"]},"message":{"type":"string"}},"required":["status","message"]})
         } else {
             json!({"type":"object","properties":{"status":{"type":"string","enum":["tech","business","review"]},"message":{"type":"string"},"tests_passed":{"type":"boolean"},"reviewed":{"type":"boolean"}},"required":["status","message","tests_passed","reviewed"]})
         };
-        let rules = if checking {
+        let rules = if stage == QA {
+            QA_SCOPE
+        } else if checking {
             "Independently check the task without changing code. Return passed and message. Missing evidence is a failure."
         } else if building {
             "Build only. Never edit source or configuration. Return error if the build fails or needs permission."
@@ -1211,6 +1325,28 @@ fn legacy_analysis_retry_preserves_links_and_unstarted_tasks() -> Result<()> {
     assert_eq!(saved.jobs[0].start, 0);
     assert_eq!(saved.jobs[1].revision, 1);
     fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn analysis_legacy_ai_readiness_requires_recheck() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch("CREATE TABLE state(id INTEGER PRIMARY KEY,body TEXT)")?;
+    let mut data = Data::default();
+    for (checked, start) in [(false, 0), (true, 0), (false, 10)] {
+        data.jobs.push(Job {
+            phase: Ready,
+            analysis_session: "old".into(),
+            business_rules_checked: checked,
+            start,
+            ..Default::default()
+        });
+    }
+    save(&c, &data)?;
+    let loaded = load(&c)?;
+    assert_eq!(loaded.jobs[0].phase, Info);
+    assert_eq!(loaded.jobs[1].phase, Ready);
+    assert_eq!(loaded.jobs[2].phase, Ready);
     Ok(())
 }
 

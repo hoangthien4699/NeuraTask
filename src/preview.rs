@@ -217,9 +217,9 @@ fn preview() {
         partial: String::new(),
         id: a.selected.clone(),
         started: Instant::now() - Duration::from_secs(24),
-        files: 1855,
-        matches: 68,
-        detail: "Architect · Opus · 6 trích đoạn".into(),
+        files: 0,
+        matches: 0,
+        detail: "Architect · Opus · Chỉ đọc dự án".into(),
         stage: "Đã gửi yêu cầu · Đang chờ Claude CLI".into(),
     });
     a.busy = true;
@@ -412,10 +412,12 @@ fn onboarding_clicks() {
 fn motion_idle_in_background() {
     let mut a = empty(mpsc::channel().0, mpsc::channel().1);
     a.t = 1.45;
-    update(&mut a, Msg::Focus(false));
+    let main = iced::window::Id::unique();
+    a.pet.main = Some(main);
+    update(&mut a, Msg::Focus(main, false));
     update(&mut a, Msg::Tick);
     assert_eq!(a.t, 1.45);
-    update(&mut a, Msg::Focus(true));
+    update(&mut a, Msg::Focus(main, true));
     let next = a.last_frame + Duration::from_millis(42);
     animate(&mut a, next);
     assert!((a.t - 1.492).abs() < 0.001);
@@ -425,11 +427,13 @@ fn motion_idle_in_background() {
 fn animation_continues_from_paused_frame() {
     let mut a = empty(mpsc::channel().0, mpsc::channel().1);
     a.t = 2.1;
-    update(&mut a, Msg::Focus(false));
+    let main = iced::window::Id::unique();
+    a.pet.main = Some(main);
+    update(&mut a, Msg::Focus(main, false));
     let later = a.last_frame + Duration::from_secs(100);
     animate(&mut a, later);
     assert_eq!(a.t, 2.1);
-    update(&mut a, Msg::Focus(true));
+    update(&mut a, Msg::Focus(main, true));
     let next = a.last_frame + Duration::from_millis(42);
     animate(&mut a, next);
     assert!((a.t - 2.142).abs() < 0.001);
@@ -851,4 +855,205 @@ fn preview_renderer() -> iced::Renderer {
         }
     });
     iced::Renderer::new(style::BODY, iced::Pixels(16.))
+}
+
+#[cfg(windows)]
+#[test]
+fn pet_body_press_and_motion() {
+    let mut a = empty(mpsc::channel().0, mpsc::channel().1);
+    let size = iced::Size::new(248., 192.);
+    let first = raster(pet::compact(&a), 248, 192, 1.);
+    a.t = 1.;
+    assert_ne!(first.data(), raster(pet::compact(&a), 248, 192, 1.).data());
+    for enabled in [true, false] {
+        a.motion = enabled;
+        assert!(matches!(
+            click_test_content(pet::compact(&a), size, 100., 145.).as_slice(),
+            [Msg::PetPress(true)]
+        ));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Render one full cycle of the Windows pet"]
+fn export_windows_pet() {
+    std::fs::create_dir_all("target/ui").unwrap();
+    let file = std::fs::File::create("target/ui/NeuraTask-Pet.gif").unwrap();
+    let mut gif = gif::Encoder::new(file, 306, 188, &[]).unwrap();
+    gif.set_repeat(gif::Repeat::Infinite).unwrap();
+    for i in 0..100 {
+        let pet = container(bot::floating(i as f32 / 25., true, false, CYAN))
+            .center(Fill)
+            .style(|_| container::Style {
+                background: Some(iced::color!(0xeaf7ff).into()),
+                ..Default::default()
+            });
+        let mut pix = raster(pet.into(), 306, 188, 2.);
+        if i % 12 == 0 {
+            pix.save_png(format!("target/ui/pet-{i}.png")).unwrap();
+        }
+        let mut frame = gif::Frame::from_rgba_speed(306, 188, pix.data_mut(), 10);
+        frame.delay = 4;
+        gif.write_frame(&frame).unwrap();
+    }
+}
+
+#[test]
+fn pet_canvas_damage_tracks_window_position() {
+    let layers = |t| {
+        let mut a = empty(mpsc::channel().0, mpsc::channel().1);
+        a.t = t;
+        let mut r = preview_renderer();
+        let mut ui = iced_runtime::UserInterface::build(
+            pet::compact(&a), iced::Size::new(248., 192.), Default::default(), &mut r,
+        );
+        let _ = ui.draw(&mut r, &style::theme(), &renderer::Style::default(), mouse::Cursor::Unavailable);
+        r.layers().to_vec()
+    };
+    let before = layers(0.);
+    let after = layers(1.);
+    let changed = before.iter().zip(&after)
+        .flat_map(|(old, new)| iced_tiny_skia::Layer::damage(old, new));
+    assert!(changed.into_iter().any(|rect| rect.contains(iced::Point::new(100., 145.))),
+        "incremental repaint skipped the floating cat");
+}
+
+#[test]
+fn pet_close_cannot_pause_restored_window() {
+    let mut app = empty(mpsc::channel().0, mpsc::channel().1);
+    let main = iced::window::Id::unique();
+    let pet = iced::window::Id::unique();
+    app.pet.main = Some(main);
+    app.pet.floating = Some(pet);
+    update(&mut app, Msg::Focus(main, false));
+    let _ = pet::restore(&mut app);
+    update(&mut app, Msg::Focus(main, true));
+    update(&mut app, Msg::Focus(pet, false));
+    assert!(app.focused);
+    let next = app.last_frame + Duration::from_millis(16);
+    animate(&mut app, next);
+    assert!(app.t > 0.);
+}
+
+#[test]
+fn account_without_runner() {
+    let (tx, commands) = mpsc::channel();
+    let (_worker, rx) = mpsc::channel();
+    let mut a = empty(tx, rx);
+    a.data.team = "demo".into();
+    a.data.synced = now();
+    a.data.projects.push(blank("123"));
+    update(&mut a, Msg::Edit("123".into()));
+    update(&mut a, Msg::Accounts);
+    for (field, value) in [(15, " QA "), (16, " demo "), (17, "example")] {
+        update(&mut a, Msg::Set(field, value.into()));
+    }
+    update(&mut a, Msg::Account);
+    assert!(!a.pass.is_empty());
+    a.busy = false;
+    a.status.clear();
+    render(&a, "account-save", 840, 620);
+    assert!(matches!(click_test_content(view(&a), iced::Size::new(840., 620.), 340., 548.).as_slice(), [Msg::Account]));
+    update(&mut a, Msg::Account);
+    assert!(a.pass.is_empty());
+    assert!(matches!(commands.try_recv(), Ok(Action::Account(id, role, user, _))
+        if id == "123" && role == "QA" && user == "demo"));
+    let p = &mut a.data.projects[0];
+    p.register_role("QA".into());
+    p.register_role("QA".into());
+    let restored: Project = serde_json::from_str(&serde_json::to_string(p).unwrap()).unwrap();
+    assert_eq!(restored.pending_roles, ["QA"]);
+    assert!(restored.roles.is_empty());
+}
+
+#[test]
+fn analysis_notifications_and_quick_run() {
+    let (tx, commands) = mpsc::channel();
+    let (worker, rx) = mpsc::channel();
+    let mut a = empty(tx, rx);
+    a.data.team = "demo".into();
+    a.data.synced = now();
+    a.data.projects.push(blank("123"));
+    let mut data = a.data.clone();
+    for (id, title, phase) in [
+        ("A", "Sửa lỗi hiển thị tổng tiền đơn hàng", Ready),
+        ("B", "Điều chỉnh cách tính phí giao hàng", Info),
+    ] {
+        data.jobs.push(Job {
+            id: id.into(), title: title.into(), phase, list: "123".into(),
+            name: "Bán hàng".into(), revision: 3, analysis_revision: Some(3),
+            report: "Kiểm tra cách tính tổng tiền.".into(),
+            tester_brief: "Cần xác nhận phạm vi.\n1. Đơn nội thành có được miễn phí giao hàng?".into(),
+            ..Default::default()
+        });
+    }
+    worker.send((data.clone(), "Đã đồng bộ".into(), false)).unwrap();
+    poll_background(&mut a);
+    let results = |a: &App| a.pet.alerts.iter().filter(|alert|
+        matches!(alert.change, pet::Change::Analyzed { .. })).count();
+    assert_eq!(results(&a), 2);
+    assert!(commands.try_recv().is_err());
+    let ready = a.pet.alerts[0].key;
+    let info = a.pet.alerts[1].key;
+    assert!(a.pet.alerts[1].message().contains("miễn phí giao hàng?"));
+    worker.send((data.clone(), "Đã đồng bộ".into(), false)).unwrap();
+    poll_background(&mut a);
+    assert_eq!(results(&a), 2);
+    assert!(matches!(click_test_content(pet::compact(&a), iced::Size::new(248., 192.), 180., 78.).as_slice(),
+        [Msg::QuickRun(k)] if *k == ready));
+    assert!(matches!(click_test_content(view(&a), iced::Size::new(1160., 790.), 1070., 710.).as_slice(),
+        [Msg::QuickRun(k)] if *k == ready));
+    render(&a, "analysis-ready", 1160, 790);
+    raster(pet::compact(&a), 496, 384, 2.).save_png("target/ui/pet-ready.png").unwrap();
+    a.pet.expanded = true;
+    assert!(matches!(click_test_content(view(&a), iced::Size::new(980., 690.), 862., 246.).as_slice(),
+        [Msg::QuickRun(k)] if *k == ready));
+    render(&a, "analysis-inbox", 980, 690);
+    a.pet.expanded = false;
+    a.pet.expire_bubble(Instant::now() + Duration::from_secs(13));
+    render(&a, "analysis-info", 1160, 790);
+    raster(pet::compact(&a), 496, 384, 2.).save_png("target/ui/pet-info.png").unwrap();
+    let _ = dispatch(&mut a, Msg::QuickRun(info));
+    a.busy = true;
+    let _ = dispatch(&mut a, Msg::QuickRun(ready));
+    a.busy = false;
+    a.notes.insert("A".into(), text_editor::Content::with_text("Chưa lưu"));
+    let _ = dispatch(&mut a, Msg::QuickRun(ready));
+    a.notes.clear();
+    a.data.jobs[0].revision += 1;
+    let _ = dispatch(&mut a, Msg::QuickRun(ready));
+    assert!(commands.try_recv().is_err());
+    a.data = data.clone();
+    a.selected = "B".into();
+    a.options.entry("A".into()).or_default().active = "Testing".into();
+    let _ = dispatch(&mut a, Msg::QuickRun(ready));
+    assert!(matches!(commands.try_recv(), Ok(Action::Act(id, 3, _, at, opts))
+        if id == "A" && at > 0 && opts.active == "Testing"));
+    assert!(a.busy && a.selected == "A");
+    a.busy = false;
+    let _ = dispatch(&mut a, Msg::QuickRun(ready));
+    assert!(commands.try_recv().is_err());
+    data.jobs[1].step(Analyze);
+    worker.send((data, "Đang phân tích".into(), false)).unwrap();
+    poll_background(&mut a);
+    assert_eq!(results(&a), 0);
+}
+
+#[test]
+fn analysis_notifications_only_for_fresh_results() {
+    let mut p = blank("123");
+    p.repo = std::env::current_dir().unwrap().join("src").display().to_string();
+    let mut job = Job { list: "123".into(), title: "Tính phí".into(), id: "A".into(), ..Default::default() };
+    job.analyze(&p).unwrap();
+    let mut data = Data { projects: vec![p], jobs: vec![job], ..Default::default() };
+    let mut pet = pet::Pet::default();
+    assert_eq!(pet.analysis_results(&Data::default(), &data, false), 1);
+    let saved: Data = serde_json::from_slice(&serde_json::to_vec(&data).unwrap()).unwrap();
+    assert_eq!(pet.analysis_results(&Data::default(), &saved, false), 0);
+    data.jobs[0].inactive = true;
+    assert_eq!(pet.analysis_results(&Data::default(), &data, false), 0);
+    data.jobs[0].inactive = false;
+    data.jobs[0].error = "Lỗi".into();
+    assert_eq!(pet.analysis_results(&Data::default(), &data, false), 0);
 }

@@ -1,6 +1,12 @@
 // SwiftTerm owns keyboard, selection, rendering and scrollback. Only PTY bytes
 // and window dimensions cross the bridge, on the main winit thread.
 use super::*;
+#[cfg(windows)]
+#[path = "windows_terminal.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+mod platform {
+use super::*;
 use std::ffi::c_void;
 extern "C" {
     fn ths_mount(view: *mut c_void, slot: usize, title: *const std::ffi::c_char) -> bool;
@@ -64,7 +70,13 @@ pub fn smoke() -> bool {
 pub fn layout(zoom: isize, focus: usize) {
     unsafe { ths_layout(zoom, focus) }
 }
+}
+pub use platform::*;
 pub fn view(a: &App, t: &terminal::Terminal) -> Element<'static, Msg> {
+    #[cfg(windows)]
+    let isolated = standalone();
+    #[cfg(not(windows))]
+    let isolated = false;
     let control = |label: &'static str, selected| {
         button(text(label).size(14).font(style::MEDIUM))
             .padding([7, 10])
@@ -95,9 +107,10 @@ pub fn view(a: &App, t: &terminal::Terminal) -> Element<'static, Msg> {
                     .on_press(Msg::EndTerm(true)),
             );
     } else {
-        top = top
-            .push(control("Công việc", false).on_press(Msg::TermList))
-            .push(control("Lưới", !a.zoom).on_press(Msg::Grid(None)));
+        if !isolated {
+            top = top.push(control("Công việc", false).on_press(Msg::TermList));
+        }
+        top = top.push(control("Lưới", !a.zoom).on_press(Msg::Grid(None)));
         for slot in 0..4 {
             if let Some(term) = a.parked.iter().chain(Some(t)).find(|v| v.slot == slot) {
                 top = top.push(
@@ -123,10 +136,14 @@ pub fn view(a: &App, t: &terminal::Terminal) -> Element<'static, Msg> {
             }
         }
         top = top.push(horizontal_space());
-        if a.parked.len() < 3 {
+        if !isolated && a.parked.len() < 3 {
             top = top
                 .push(control("+ Task", false).on_press(Msg::TermList))
                 .push(control("+ CLI", false).on_press_maybe((!a.busy).then_some(Msg::Standalone)));
+        }
+        #[cfg(windows)]
+        if a.parked.len() < 3 {
+            top = top.push(control("+ PS", false).on_press_maybe((!a.busy).then_some(Msg::PowerShell)));
         }
         if a.zoom || a.parked.is_empty() {
             top = top.push(

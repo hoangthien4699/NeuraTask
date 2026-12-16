@@ -23,6 +23,8 @@ pub fn hash(s: &str) -> String {
 pub struct Project {
     pub agents: crate::agents::Settings,
     pub roles: Vec<String>,
+    pub pending_roles: Vec<String>,
+    pub test_guide: String,
     pub runner: String,
     pub runner_hash: String,
     pub auto_reply: bool,
@@ -40,6 +42,21 @@ pub struct Project {
     pub apk: String,
 }
 impl Project {
+    pub fn agent_tests(&self) -> bool {
+        self.runner.is_empty() && (!self.pending_roles.is_empty() || !self.test_guide.trim().is_empty())
+    }
+
+    pub fn register_role(&mut self, role: String) {
+        let roles = if self.runner.is_empty() {
+            &mut self.pending_roles
+        } else {
+            &mut self.roles
+        };
+        if !roles.contains(&role) {
+            roles.push(role);
+        }
+    }
+
     pub fn context(&self) -> Result<String> {
         // New links let the agent inspect documentation inside its isolated worktree.
         if self.md.is_empty() {
@@ -50,6 +67,7 @@ impl Project {
         Ok(raw)
     }
     pub fn validate(&self) -> Result<()> {
+        safe_context(&self.test_guide)?;
         if !self.roles.is_empty() || !self.runner.is_empty() {
             let r = Path::new(&self.runner);
             ensure!(
@@ -126,8 +144,12 @@ pub struct Job {
     pub passed: Vec<String>,
     pub verified_reply: bool,
     pub session: String,
+    // Transient completion marker. Loading saved jobs must not replay notifications.
+    #[serde(skip)]
+    pub analysis_revision: Option<u64>,
     pub analysis_session: String,
     pub analysis_scope: String,
+    pub business_rules_checked: bool,
     pub digest: String,
     pub inactive: bool,
     pub clickup_listed: Option<bool>,
@@ -196,6 +218,11 @@ impl Job {
         self.step(if p.android() { Build } else { Close });
         Ok(())
     }
+    fn finish_analysis(&mut self, ready: bool) {
+        self.step(if ready { Ready } else { Info });
+        self.analysis_revision = Some(self.revision);
+    }
+
     pub fn analyze(&mut self, p: &Project) -> Result<()> {
         self.analyze_using(p, None)
     }
@@ -224,9 +251,34 @@ impl Job {
             self.comments.len(),
             blocks.len() / 2
         );
-        live.change("Đang quét mã nguồn");
+        live.change("Đang đọc ngữ cảnh dự án");
         let context = p.context()?;
         self.context_hash = hash(&context);
+        if self.analysis_scope != crate::analysis::scope(self, p) {
+            self.analysis_session.clear();
+            self.analysis_scope.clear();
+        }
+        self.tester_brief.clear();
+        if p.ai {
+            let (ready, report, brief) =
+                crate::analysis::inspect(self, p, &context, &mut live, blocks)?;
+            self.report = report;
+            self.tester_brief = brief;
+            self.business_rules_checked = ready;
+            crate::evidence::delivered(self);
+            self.finish_analysis(ready);
+            self.log.push(format!("Phân tích với Claude • {}", live.elapsed()));
+            return Ok(());
+        }
+
+        // Keyword matching is only used by the offline report.
+        if !self.analysis_session.is_empty() {
+            self.business_rules_checked = false;
+            self.report = "Chọn Phân tích với CLI để kiểm tra lại các quy tắc nghiệp vụ đã phân tích bằng Claude.".into();
+            self.finish_analysis(false);
+            return Ok(());
+        }
+        live.change("Đang quét mã nguồn");
         let request = format!(
             "{} {} {} {}",
             self.title,
@@ -308,17 +360,12 @@ impl Job {
         live.matches = hits.len();
         live.change("Đang đối chiếu các tệp liên quan");
         hits.sort_by(|a, b| b.cmp(a));
-        // Keyword matches rank excerpts only. A task can describe new functionality.
+        // A new feature may have no keyword matches.
         let ready = !self.desc.trim().is_empty()
             || !self.note.trim().is_empty()
             || !self.comments.is_empty()
             || !blocks.is_empty()
             || self.title.split_whitespace().count() >= 2;
-        if self.analysis_scope != crate::analysis::scope(self, p) {
-            self.analysis_session.clear();
-            self.analysis_scope.clear();
-        }
-        self.tester_brief.clear();
         self.report = format!(
             "### Đã đọc {count} tệp\n\n{}\n\n{}",
             hits.iter()
@@ -332,18 +379,10 @@ impl Job {
                 "Bạn muốn thay đổi hành vi nào?"
             }
         );
-        let mut approved = ready;
-        if p.ai {
-            let (ok, report, brief) =
-                crate::analysis::inspect(self, p, &context, &hits, &mut live, blocks)?;
-            approved = ok;
-            self.report = report;
-            self.tester_brief = brief;
-            crate::evidence::delivered(self);
-        } else if !p.roles.is_empty() {
+        if !p.roles.is_empty() {
             self.report += &format!("\nVai trò cần kiểm tra • {}", p.roles.join(", "));
         }
-        self.step(if approved { Ready } else { Info });
+        self.finish_analysis(ready);
         self.log.push(format!(
             "Phân tích • {} • {} tệp đã đọc • {} tệp khớp",
             live.elapsed(),

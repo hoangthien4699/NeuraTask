@@ -54,16 +54,16 @@ public func postTaskNotification(
     Task { @MainActor in
         do {
             let allowed = try await center.requestAuthorization(options: [.alert])
-            if diagnostic { print("TaskBot notification authorization: \(allowed)") }
+            if diagnostic { print("NeuraTask notification authorization: \(allowed)") }
             if allowed {
                 try await center.add(request)
                 if diagnostic {
                     let settings = await center.notificationSettings()
-                    print("TaskBot notification queued, alert setting: \(settings.alertSetting.rawValue), style: \(settings.alertStyle.rawValue)")
+                    print("NeuraTask notification queued, alert setting: \(settings.alertSetting.rawValue), style: \(settings.alertStyle.rawValue)")
                 }
             }
         } catch {
-            if diagnostic { print("TaskBot notification error: \(error.localizedDescription)") }
+            if diagnostic { print("NeuraTask notification error: \(error.localizedDescription)") }
         }
     }
 }

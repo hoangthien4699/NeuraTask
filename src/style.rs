@@ -69,7 +69,7 @@ pub fn project_mark(key: &str, name: &str) -> Element<'static, Msg> {
 }
 pub fn theme() -> Theme {
     Theme::custom(
-        "TaskBot THS".into(),
+        "NeuraTask".into(),
         iced::theme::Palette {
             background: BG,
             text: FG,

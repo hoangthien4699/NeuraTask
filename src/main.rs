@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod android;
 mod bot;
 mod claude;
@@ -7,7 +9,7 @@ mod style;
 use style::{BOLD, CYAN, FG, ROSE, STEEL, SUB};
 mod agents;
 mod analysis;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod native_terminal;
 mod report;
 mod roles;
@@ -34,7 +36,7 @@ use std::{
 fn main() -> iced::Result {
     #[cfg(target_os = "macos")]
     pet::prepare(false);
-    iced::daemon("TaskBot THS", dispatch, pet::draw)
+    iced::daemon("NeuraTask", dispatch, pet::draw)
         .font(style::FONTS[0])
         .font(style::FONTS[1])
         .font(style::FONTS[2])
@@ -50,8 +52,40 @@ fn main() -> iced::Result {
         .antialiasing(true)
         .run_with(pet::start)
 }
+#[cfg(windows)]
+fn windows_frames(a: &App) -> Subscription<Msg> {
+    use iced::futures::stream;
+    use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+
+    if !a.motion || (!a.focused && a.pet.floating.is_none()) {
+        return Subscription::none();
+    }
+
+    // Request millisecond timer resolution only while an animation is active.
+    struct FrameClock(bool);
+    impl Drop for FrameClock {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { timeEndPeriod(1); }
+            }
+        }
+    }
+
+    let frames = stream::unfold(None, |clock| async move {
+        let (guard, mut interval) = clock.unwrap_or_else(|| {
+            let guard = FrameClock(unsafe { timeBeginPeriod(1) } == 0);
+            let mut interval = tokio::time::interval(Duration::from_nanos(1_000_000_000 / 60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            (guard, interval)
+        });
+        interval.tick().await;
+        Some((Msg::Frame, Some((guard, interval))))
+    });
+    Subscription::run_with_id(std::any::TypeId::of::<FrameClock>(), frames)
+}
+
 fn tick(a: &App) -> Subscription<Msg> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     if a.terminal.is_some() {
         return iced::time::every(Duration::from_millis(16)).map(|_| Msg::Tick);
     }
@@ -77,6 +111,7 @@ fn tick(a: &App) -> Subscription<Msg> {
             }),
         ]);
     }
+    #[cfg(not(windows))]
     let frame = if a.motion && a.pet.floating.is_some() {
         Some(
             if a.pet
@@ -105,19 +140,24 @@ fn tick(a: &App) -> Subscription<Msg> {
         if a.pet.floating.is_some() {
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. }) => Some(Msg::PetActive),
+                #[cfg(windows)]
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Msg::PetRelease),
                 _ => None,
             })
         } else {
             Subscription::none()
         },
+        #[cfg(windows)]
+        windows_frames(a),
+        #[cfg(not(windows))]
         frame.map_or_else(Subscription::none, |interval| {
             iced::time::every(Duration::from_millis(interval)).map(|_| Msg::Frame)
         }),
         iced::time::every(Duration::from_millis(update_interval)).map(|_| Msg::Tick),
-        iced::event::listen_with(|event, status, _| match event {
+        iced::event::listen_with(|event, status, id| match event {
             iced::Event::Window(iced::window::Event::Resized(s)) => Some(Msg::Size(s)),
-            iced::Event::Window(iced::window::Event::Focused) => Some(Msg::Focus(true)),
-            iced::Event::Window(iced::window::Event::Unfocused) => Some(Msg::Focus(false)),
+            iced::Event::Window(iced::window::Event::Focused) => Some(Msg::Focus(id, true)),
+            iced::Event::Window(iced::window::Event::Unfocused) => Some(Msg::Focus(id, false)),
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
                 modifiers,
@@ -128,6 +168,17 @@ fn tick(a: &App) -> Subscription<Msg> {
     ])
 }
 fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
+    #[cfg(all(windows, debug_assertions))]
+    if matches!(msg, Msg::Tick) && native_terminal::checking() {
+        assert!(a.epoch.elapsed().as_secs() < 30, "WebView2 timeout: {}", a.status);
+        if a.terminal.as_ref().is_some_and(|t| t.mounted && t.ended) && native_terminal::verified() {
+            if a.parked.len() < 3 {
+                return dispatch(a, Msg::PowerShell);
+            }
+            eprintln!("PASS: 4 xterm.js / ConPTY round trips");
+            return iced::exit();
+        }
+    }
     #[cfg(target_os = "macos")]
     if matches!(msg, Msg::Tick) && a.status == "notification-check" {
         a.status = "Đang kiểm tra banner macOS".into();
@@ -181,11 +232,29 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
             eprintln!("pet restored");
             return iced::exit();
         }
+        if let Some(id) = a.pet.floating.filter(|_| (8000..11000).contains(&t)) {
+            let phase = a.t;
+            return iced::window::screenshot(id).map(move |shot| {
+                use std::hash::{Hash, Hasher};
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                shot.bytes.hash(&mut hash);
+                static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let pixels = hash.finish();
+                let previous = LAST.swap(pixels, std::sync::atomic::Ordering::Relaxed);
+                assert_ne!(previous, pixels, "Pet image stalled at {phase:.2}");
+                eprintln!("Pet phase {phase:.2}, pixels {pixels:x}");
+                Msg::Stay
+            });
+        }
         if t > 11400 && a.pet.floating.is_some() {
+            let frames = bot::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("Floating pet: {frames} draws");
+            assert!(frames > 10, "floating pet stopped drawing");
             let key = a.pet.alerts[0].key;
             return dispatch(a, Msg::PetRead("demo".into(), Some(key)));
         }
         if t > 650 && a.pet.floating.is_none() && !a.pet.alerts.is_empty() {
+            bot::MEASURE.store(true, std::sync::atomic::Ordering::Relaxed);
             let open = pet::shrink(a);
             a.pet.show_bubble(Instant::now());
             return open;
@@ -194,6 +263,17 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
     match &msg {
         Msg::Shrink => return pet::shrink(a),
         Msg::Restore => return pet::restore(a),
+        #[cfg(windows)]
+        Msg::PetPress(body) => {
+            a.pet.activity = Some(Instant::now());
+            a.pet.drag = pet::drag::Drag::start(*body);
+            return iced::Task::none();
+        }
+        #[cfg(windows)]
+        Msg::PetActive | Msg::PetRelease if a.pet.drag.is_some() => {
+            a.pet.activity = Some(Instant::now());
+            return pet::drag::pointer(a, matches!(msg, Msg::PetRelease));
+        }
         Msg::PetOpened(id) if a.pet.floating == Some(*id) => return pet::opened(a, *id),
         #[cfg(not(target_os = "macos"))]
         Msg::DragPet => {
@@ -207,6 +287,18 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
             a.watching = None;
             a.pet.expanded = true;
             return focus_task_window(a);
+        }
+        Msg::QuickRun(key) => {
+            let Some(alert) = a.pet.alerts.iter().find(|item| item.key == *key) else {
+                return iced::Task::none();
+            };
+            let Some(action) = pet::quick_action(a, alert) else {
+                return iced::Task::none();
+            };
+            let id = alert.id.clone();
+            let focus = dispatch(a, Msg::PetRead(id, Some(*key)));
+            update(a, Msg::Go(action));
+            return focus;
         }
         Msg::PetRead(id, key) => {
             if let Some(key) = key {
@@ -242,6 +334,11 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
         }
         _ => (),
     }
+    if matches!(msg, Msg::CopyTemplate) {
+        a.status = "Đã sao chép mẫu. Dán vào mô tả task trên ClickUp.".into();
+        a.failure = false;
+        return iced::clipboard::write(include_str!("../docs/mau-task-clickup.md").to_owned());
+    }
     if let Msg::CopyCliCommand(command) = msg {
         return iced::clipboard::write(command.to_owned());
     }
@@ -275,9 +372,18 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
             | Msg::Accounts
     );
     let links = a.links;
+    #[cfg(windows)]
+    if a.status == "terminal-grid" && matches!(msg, Msg::Mounted(true)) {
+        update(a, msg);
+        if a.parked.len() < 3 {
+            return iced::Task::done(Msg::PowerShell);
+        }
+        a.status = "Terminal độc lập".into();
+        return iced::Task::none();
+    }
     let previous_slot = a.terminal.as_ref().map(|t| t.slot);
     update(a, msg);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     if a.terminal
         .as_ref()
         .is_some_and(|t| Some(t.slot) != previous_slot)
@@ -337,7 +443,7 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
     }
     if a.benchmark && a.epoch.elapsed() >= Duration::from_secs(9) {
         eprintln!(
-            "TaskBot UI check: {} pet draws in {:.2}s",
+            "NeuraTask UI check: {} pet draws in {:.2}s",
             bot::FRAMES.load(std::sync::atomic::Ordering::Relaxed),
             a.epoch.elapsed().as_secs_f64()
         );
@@ -438,6 +544,16 @@ struct App {
     other_query: String,
 }
 fn init() -> (App, iced::Task<Msg>) {
+    #[cfg(windows)]
+    if native_terminal::standalone() {
+        let mut a = empty(mpsc::channel().0, mpsc::channel().1);
+        a.busy = false;
+        a.status = "Terminal độc lập".into();
+        if std::env::args().any(|v| v == "--terminal-grid") {
+            a.status = "terminal-grid".into();
+        }
+        return (a, iced::Task::done(Msg::PowerShell));
+    }
     #[cfg(target_os = "macos")]
     if std::env::args().any(|arg| arg == "--check-desktop-notification") {
         let mut a = empty(mpsc::channel().0, mpsc::channel().1);
@@ -459,15 +575,16 @@ fn init() -> (App, iced::Task<Msg>) {
         a.data.jobs.push(Job {
             id: "demo".into(),
             title: "Kiểm tra giao diện thông báo".into(),
-            name: "TaskBot THS".into(),
+            name: "NeuraTask".into(),
             ..Default::default()
         });
         a.pet.add_alerts(vec![pet::Alert::new(
             "demo".into(),
             pet::Change::Status("Testing".into()),
             "Kiểm tra giao diện thông báo".into(),
-            "TaskBot THS".into(),
+            "NeuraTask".into(),
         )]);
+        bot::MEASURE.store(true, std::sync::atomic::Ordering::Relaxed);
         a.status = "pet-test".into();
         return (a, iced::Task::none());
     }
@@ -638,23 +755,31 @@ enum Msg {
     Shrink,
     Restore,
     PetActive,
+    #[cfg(windows)]
+    PetPress(bool),
+    #[cfg(windows)]
+    PetRelease,
     DismissPetNotice(u64),
     #[cfg(not(target_os = "macos"))]
     DragPet,
     PetOpened(iced::window::Id),
     Closed(iced::window::Id),
     PetRead(String, Option<u64>),
+    QuickRun(u64),
     PetInbox,
     Inbox,
     ClearInbox,
     Watch(Option<String>),
     AnalyzeChat(String),
     CopyCliCommand(&'static str),
+    CopyTemplate,
     TermList,
     Grid(Option<usize>),
     Standalone,
+    #[cfg(windows)]
+    PowerShell,
     OpenTerm(String),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     Mounted(bool),
     #[cfg(not(target_os = "macos"))]
     Keys(String),
@@ -677,7 +802,7 @@ enum Msg {
     IgnoreLink,
     Motion,
     Setup,
-    Focus(bool),
+    Focus(iced::window::Id, bool),
     Tab(bool),
     Page(bool),
     Select(String),
@@ -715,6 +840,7 @@ fn field(p: &mut Project, i: usize) -> &mut String {
         1 => &mut p.repo,
         4 => &mut p.agent,
         9 => &mut p.apk_dir,
+        19 => &mut p.test_guide,
         _ => &mut p.runner,
     }
 }
@@ -796,7 +922,26 @@ fn update(a: &mut App, m: Msg) {
             watch.tick(&a.data, &mut a.pet);
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
+    if matches!(m, Msg::PowerShell) {
+        if a.busy || a.parked.len() + usize::from(a.terminal.is_some()) >= 4 {
+            return;
+        }
+        match native_terminal::shell() {
+            Ok(term) => {
+                let (tx, rx) = mpsc::channel();
+                tx.send(term).unwrap();
+                a.terminal_rx = rx;
+                poll_background(a);
+            }
+            Err(e) => {
+                a.failure = true;
+                a.status = format!("Không mở được PowerShell · {e:#}");
+            }
+        }
+        return;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
     {
         if matches!(m, Msg::Tick) {
             for t in &mut a.parked {
@@ -870,21 +1015,21 @@ fn update(a: &mut App, m: Msg) {
         }
     }
     if let Some(term) = a.terminal.as_mut() {
-        let poll_worker = cfg!(target_os = "macos") && matches!(m, Msg::Tick) && a.busy;
+        let poll_worker = cfg!(any(windows, target_os = "macos")) && matches!(m, Msg::Tick) && a.busy;
         match m {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             Msg::Mounted(success) => {
                 if success {
                     term.mounted = true;
                 } else {
                     a.terminal = None;
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(windows, target_os = "macos"))]
                     native_terminal::layout(-2, 0);
                     a.failure = true;
-                    a.status = "Không gắn được terminal vào cửa sổ TaskBot.".into();
+                    a.status = "Không gắn được terminal vào cửa sổ NeuraTask.".into();
                 }
             }
-            Msg::Tick => term.tick(),
+            Msg::Tick if term.mounted || !cfg!(windows) => term.tick(),
             #[cfg(not(target_os = "macos"))]
             Msg::Keys(s) => term.send(s),
             #[cfg(not(target_os = "macos"))]
@@ -907,7 +1052,7 @@ fn update(a: &mut App, m: Msg) {
                     a.selected = id;
                     refresh_preview(a);
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 if !a.parked.is_empty() {
                     update(a, Msg::Grid(None));
                 }
@@ -932,7 +1077,7 @@ fn update(a: &mut App, m: Msg) {
         return poll_background(a);
     }
     match m {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         Msg::Mounted(_) => (),
         #[cfg(not(target_os = "macos"))]
         Msg::Keys(_) | Msg::ScrollTerm(_) | Msg::Paste | Msg::CopyScreen | Msg::Pasted(_) => (),
@@ -942,6 +1087,8 @@ fn update(a: &mut App, m: Msg) {
                 a.size = s
             }
         }
+        #[cfg(windows)]
+        Msg::PetPress(_) | Msg::PetRelease => (),
         Msg::PetActive => a.pet.activity = Some(Instant::now()),
         Msg::DismissPetNotice(key) => a.pet.dismiss_bubble(key),
         #[cfg(not(target_os = "macos"))]
@@ -950,6 +1097,7 @@ fn update(a: &mut App, m: Msg) {
         | Msg::Restore
         | Msg::PetOpened(_)
         | Msg::Closed(_)
+        | Msg::QuickRun(_)
         | Msg::PetRead(..)
         | Msg::PetInbox => (),
         Msg::Inbox => {
@@ -975,6 +1123,8 @@ fn update(a: &mut App, m: Msg) {
                 update(a, Msg::Go(Action::ScanChat(id)));
             }
         }
+        #[cfg(windows)]
+        Msg::PowerShell => unreachable!(),
         Msg::Standalone => {
             if a.busy || a.benchmark {
                 return;
@@ -1020,11 +1170,18 @@ fn update(a: &mut App, m: Msg) {
                 a.status = "Chưa có phiên lập trình để tiếp tục.".into();
             }
         }
-        Msg::Focus(v) => {
-            a.focused = v;
-            a.last_frame = Instant::now()
+        Msg::Focus(id, focused) => {
+            // A closing pet can lose focus after the main window has already regained it.
+            #[cfg(windows)]
+            if !focused && a.pet.floating == Some(id) {
+                a.pet.drag = None;
+            }
+            if a.pet.main == Some(id) && a.focused != focused {
+                a.focused = focused;
+                a.last_frame = Instant::now();
+            }
         }
-        Msg::Tab(_) | Msg::CopyBrief | Msg::IgnoreLink => {}
+        Msg::Tab(_) | Msg::CopyBrief | Msg::CopyTemplate | Msg::IgnoreLink => {}
         Msg::Session(id, open) => a.sessions.entry(id).or_default().toggle = Some(open),
         Msg::TaskTab(tab) => {
             a.tab = tab;
@@ -1114,13 +1271,16 @@ fn update(a: &mut App, m: Msg) {
             a.data.choices.clear();
         }
         Msg::Account => {
+            if a.busy || a.benchmark {
+                return;
+            }
             let pass = std::mem::take(&mut a.pass);
             update(
                 a,
                 Msg::Go(Action::Account(
                     a.form.id.clone(),
                     a.role.trim().into(),
-                    a.username.clone(),
+                    a.username.trim().into(),
                     pass,
                 )),
             )
@@ -1639,10 +1799,18 @@ fn task_error_panel<'a>(
 
 fn view<'a>(a: &'a App) -> Element<'a, Msg> {
     if let Some(term) = &a.terminal {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         return native_terminal::view(a, term);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         return term.view();
+    }
+    #[cfg(windows)]
+    if native_terminal::standalone() {
+        return container(column![
+            text("Terminal độc lập").font(BOLD).size(24),
+            text(a.status.clone()),
+            button("Mở PowerShell").on_press(Msg::PowerShell)
+        ].spacing(16)).center(Fill).into();
     }
     if let Some(id) = &a.watching {
         let live = a.activity.as_ref().filter(|run| run.id == *id);
@@ -1659,12 +1827,11 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         }
         if let Some(run) = live {
             log = log.push(
-                text(format!(
-                    "{}  ·  {}  ·  {} tệp đã đọc",
-                    run.elapsed(),
-                    run.stage,
-                    run.files
-                ))
+                text(if run.files > 0 {
+                    format!("{}  ·  {}  ·  {} tệp đã đọc", run.elapsed(), run.stage, run.files)
+                } else {
+                    format!("{}  ·  {}", run.elapsed(), run.stage)
+                })
                 .color(iced::color!(0x78e3dc)),
             );
             if !run.partial.is_empty() {
@@ -1738,8 +1905,8 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             .on_press_maybe((!a.busy).then_some(Msg::Go(act)))
     };
     let brand = row![
-        bot::avatar(a.t, false, false, CYAN, 33.),
-        text("TaskBot THS")
+        bot::avatar(a.t, cfg!(windows) && a.motion && a.focused, false, CYAN, 33.),
+        text("NeuraTask")
             .font(BOLD)
             .size(17)
             .color(style::CHROME_TEXT)
@@ -1859,7 +2026,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 .height(Fill)
                 .into()
         };
-        container(column![
+        let page: Element<'a, Msg> = container(column![
             container(top)
                 .padding([11, 18])
                 .width(Fill)
@@ -1871,11 +2038,24 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         .width(Fill)
         .height(Fill)
         .style(|_| container::Style::default().background(style::BG).color(FG))
-        .into()
+        .into();
+        if let Some(alert) = a.pet.visible_bubble().filter(|item| {
+            !a.pet.expanded && a.editing_agents.is_none() && !a.setup
+                && matches!(item.change, pet::Change::Analyzed { .. })
+        }) {
+            let card = opaque(container(pet::result_card(a, alert, false, true)).width(386));
+            stack![
+                page,
+                container(card).align_right(Fill).align_bottom(Fill)
+                    .padding(iced::Padding::new(16.).bottom(48.))
+            ].into()
+        } else {
+            page
+        }
     };
     if a.pet.expanded {
         let mut items = column![row![
-            text("Thông báo ClickUp").size(25).font(BOLD),
+            text("Thông báo").size(25).font(BOLD),
             horizontal_space(),
             button("Đã đọc tất cả")
                 .style(style::ghost)
@@ -1890,7 +2070,11 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             items = items.push(text("Chưa có cập nhật mới.").color(SUB));
         }
         for alert in &a.pet.alerts {
-            items = items.push(pet::notice(alert, false));
+            items = items.push(if matches!(alert.change, pet::Change::Analyzed { .. }) {
+                pet::result_card(a, alert, false, false)
+            } else {
+                pet::notice(alert, false)
+            });
         }
         if a.pending_notice.is_some() {
             items = items.push(
@@ -2032,7 +2216,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             let form=column![
                 text("Kết nối ClickUp").font(BOLD).size(25),
                 credentials(a),
-                text("TaskBot tự tìm Workspace. Token được lưu trong kho bảo mật sau khi đồng bộ thành công.").size(14).color(SUB),
+                text("NeuraTask tự tìm Workspace. Token được lưu trong kho bảo mật sau khi đồng bộ thành công.").size(14).color(SUB),
                 row![
                     button("Quay lại")
                         .style(style::ghost)
@@ -2101,6 +2285,12 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         ]
         .spacing(19)
         .width(Fill);
+        #[cfg(windows)]
+        let hello = hello.push(if a.parked.is_empty() {
+            button("PowerShell").on_press_maybe((!a.busy).then_some(Msg::PowerShell))
+        } else {
+            button("Terminal").on_press(Msg::Grid(None))
+        });
         let greeting = row![
             hello,
             bot::avatar(a.t, a.motion && a.focused, a.busy, CYAN, 236.)
@@ -2315,11 +2505,16 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         }
         if a.show_accounts {
             if let Some(saved) = current {
-                right=right.push(text(format!("Dự án {}   •   Bộ test {}",saved.id,saved.runner))).push(text("Mỗi vai trò có một tài khoản riêng trong kho hệ điều hành. Lưu lại cùng tên để thay đổi.").size(14));
-                for role in &saved.roles {
+                right = right.push(text(format!("Dự án {}", saved.id)))
+                    .push(text("Mỗi vai trò có một tài khoản. Lưu lại cùng tên để cập nhật.").size(14));
+                for role in saved.roles.iter().chain(&saved.pending_roles) {
                     let key = format!("forget/{role}");
                     right = right.push(row![
-                        text(role).width(Fill),
+                        text(if saved.runner.is_empty() {
+                            format!("{role}  •  Agent QA")
+                        } else {
+                            role.clone()
+                        }).width(Fill),
                         if a.confirm == key {
                             go(
                                 "Xác nhận xóa",
@@ -2362,7 +2557,6 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         .padding([10, 16])
                         .on_press_maybe(
                             (!a.busy
-                                && !saved.runner.is_empty()
                                 && !a.role.trim().is_empty()
                                 && !a.username.trim().is_empty()
                                 && !a.pass.is_empty())
@@ -2371,7 +2565,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 );
                 if saved.runner.is_empty() {
                     right = right.push(text(
-                        "Chọn và lưu bộ test ngoài kho Git trước khi thêm tài khoản.",
+                        "Agent QA nhận tên vai trò và hướng dẫn test. Tên đăng nhập và mật khẩu vẫn nằm trong kho bảo mật.",
                     ))
                 }
             } else {
@@ -2380,7 +2574,12 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         } else {
             let selected = choices.iter().find(|w| w.id == p.id).cloned();
             right = right
-                .push(style::title("Liên kết dự án"))
+                .push(row![
+                    style::title("Liên kết dự án"),
+                    horizontal_space(),
+                    button("Sao chép mẫu task").style(style::ghost)
+                        .padding([7, 10]).on_press(Msg::CopyTemplate)
+                ].align_y(iced::Center))
                 .push(text("Dự án ClickUp").size(15).font(BOLD))
                 .push(
                     pick_list(choices, selected, |w| Msg::Edit(w.id))
@@ -2451,7 +2650,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 if p.android() {
                     right=right.push(text("Thư mục đầu ra APK").font(BOLD).size(15))
                         .push(row![text_input("app/build/outputs/apk/debug",&p.apk_dir).on_input(|v|Msg::Set(9,v)).padding(9).style(style::field),button("Chọn thư mục").padding(9).style(style::ghost).on_press(Msg::Pick(9))].spacing(8).align_y(iced::Center))
-                        .push(text("Agent tự chọn lệnh build. TaskBot chỉ gửi khi tìm thấy đúng một APK mới trong thư mục này hoặc thư mục con.").size(14).color(SUB));
+                        .push(text("Agent tự chọn lệnh build. NeuraTask chỉ gửi khi tìm thấy đúng một APK mới trong thư mục này hoặc thư mục con.").size(14).color(SUB));
                 }
                 right = right.push(
                     row![
@@ -2471,7 +2670,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 right = right
                     .push(
                         row![
-                            text("Bộ test theo role").width(165),
+                            text("Bộ test tùy chọn").width(165),
                             text_input("Tệp thực thi ngoài kho Git", &p.runner)
                                 .padding(7)
                                 .style(style::field)
@@ -2486,7 +2685,19 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         .align_y(iced::Center),
                     )
                     .push(
-                        checkbox("Claude CLI phân tích mã, bình luận và tệp ClickUp", p.ai)
+                        column![
+                            text("Hướng dẫn test theo vai trò").font(BOLD).size(15),
+                            text_input("Ví dụ: Đọc docs/qa.md, kiểm tra quyền xem đơn của QA", &p.test_guide)
+                                .on_input(|s| Msg::Set(19, s)).padding(9).style(style::field),
+                            text(if p.runner.is_empty() {
+                                "Agent QA chỉ kiểm tra chức năng thay đổi và vai trò bị ảnh hưởng. Ghi kịch bản hoặc đường dẫn trong repo, không nhập thông tin đăng nhập."
+                            } else {
+                                "Đang dùng bộ test ngoài. Xóa đường dẫn bộ test và lưu để chuyển sang Agent QA theo vai trò."
+                            }).size(14).color(SUB)
+                        ].spacing(6),
+                    )
+                    .push(
+                        checkbox("Claude CLI tự đọc dự án và phân tích task ClickUp", p.ai)
                             .on_toggle(Msg::Ai),
                     )
                     .push(
@@ -2797,7 +3008,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 row![
                     bot::avatar(a.t, a.motion && a.focused, live.is_some(), CYAN, 64.),
                     column![
-                        text("TaskBot")
+                        text("NeuraTask")
                             .size(13)
                             .font(BOLD)
                             .color(style::CHROME_ACCENT),
@@ -2849,7 +3060,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                                 "Phân tích với CLI",
                                 (!a.busy && !dirty).then_some(Msg::AnalyzeChat(j.id.clone())),
                             ),
-                            text("Gửi task và trích đoạn mã cho Claude CLI rồi mở terminal")
+                            text("Claude tự đọc dự án và phân tích task trước khi mở terminal")
                                 .size(13),
                             tooltip::Position::Bottom,
                         )
@@ -2961,13 +3172,14 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                             text(activity.elapsed()).size(16).font(BOLD).color(STEEL)
                         ]
                         .spacing(8),
-                        text(format!(
-                            "Đã đọc {} tệp  ·  {} tệp khớp từ khóa",
-                            activity.files, activity.matches
-                        ))
-                        .size(14)
                     ]
                     .spacing(7);
+                    if activity.files > 0 {
+                        progress = progress.push(text(format!(
+                            "Đã đọc {} tệp  ·  {} tệp khớp từ khóa",
+                            activity.files, activity.matches
+                        )).size(14));
+                    }
                     if !activity.detail.is_empty() {
                         progress = progress.push(text(&activity.detail).color(SUB).size(14));
                     }
@@ -3433,7 +3645,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         }
                     }
                     right = right.push(
-                    text("Khi thực thi, TaskBot tạo worktree và cập nhật trạng thái theo List của task.")
+                    text("Khi thực thi, NeuraTask tạo worktree và cập nhật trạng thái theo List của task.")
                         .size(14)
                         .color(SUB),
                 );
@@ -3832,7 +4044,8 @@ fn poll_background(a: &mut App) {
         } else {
             a.pet.sync(&a.data, &data)
         };
-        a.pet.announce(new_alerts);
+        let results = a.pet.analysis_results(&a.data, &data, busy);
+        a.pet.announce(new_alerts + results);
         a.data = data;
         if changed {
             refresh_preview(a);
@@ -3852,7 +4065,7 @@ fn poll_background(a: &mut App) {
                 .find(|slot| a.parked.iter().all(|t| t.slot != *slot))
                 .unwrap();
             a.zoom = false;
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             term.resize(a.size.width, a.size.height);
             a.queued = None;
             if !term.id.is_empty() {

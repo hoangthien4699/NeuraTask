@@ -1,0 +1,21 @@
+1 ICON "assets/NeuraTask.ico"
+1 VERSIONINFO
+FILEVERSION 0,13,0,0
+PRODUCTVERSION 0,13,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "NeuraTask"
+      VALUE "ProductName", "NeuraTask"
+      VALUE "OriginalFilename", "NeuraTask.exe"
+      VALUE "FileVersion", "0.13.0"
+      VALUE "ProductVersion", "0.13.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
