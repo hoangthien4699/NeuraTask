@@ -1,0 +1,178 @@
+# TaskBot THS 0.13.0
+
+Ứng dụng Rust và iced chạy trên máy cá nhân. Bản macOS Apple Silicon đóng gói tại TaskBot THS.app, ký cục bộ. Nếu đang mở bản cũ, thoát bằng Cmd+Q trước khi mở lại. Chỉ một tiến trình được giữ SQLite. Không hạ phiên bản sau khi đã lưu dữ liệu mới.
+
+## Pet nổi
+
+Bấm **Pet** để thu gọn cửa sổ chính. Trên macOS, giữ và kéo thân pet để di chuyển. Pet nhớ vị trí sau khi thả và giảm tốc độ hoạt ảnh sau 4 giây không tương tác. Bấm pet để trở lại màn hình trước đó hoặc bấm bong bóng để mở task vừa thay đổi. Bong bóng tự ẩn sau khoảng 6 giây. Bạn cũng có thể bấm **×** để ẩn ngay. Bấm số cạnh pet để mở hộp thông báo và xem các mục chưa đọc.
+
+TaskBot kiểm tra nhanh thay đổi trên ClickUp khoảng 15 giây một lần khi ứng dụng đang mở, kể cả khi Agent đang làm việc. Bản đồng bộ gần nhất làm mốc để tránh báo lặp. Dữ liệu chi tiết được đồng bộ khi tiến trình xử lý rảnh. Mỗi cập nhật được phát hiện là một mục chưa đọc riêng, kể cả các cập nhật liên tiếp của cùng một task. Ẩn bong bóng vẫn giữ mục đó trong hộp thông báo. Khi thu gọn, pet phát một tiếng báo cho mỗi lượt có cập nhật và hiển thị task mới hoặc trạng thái mới. Bấm thông báo để mở task.
+
+Khi cửa sổ chính mở, TaskBot gửi banner qua macOS. Chọn **Cho phép** khi macOS hỏi, hoặc bật TaskBot THS trong **Cài đặt hệ thống → Thông báo**. Khi có nhiều thông báo cùng lượt, bấm banner tổng hợp để mở hộp thông báo.
+
+![Pet báo task đổi trạng thái](docs/pet.png)
+
+## Giao diện
+
+Chọn **Tất cả dự án** trong thanh bên để lọc theo một dự án. Ký hiệu viết tắt và màu dự án xuất hiện cả trong danh sách và trên task. Bấm tên nhóm để thu gọn hoặc mở rộng. Trong **Tổng quan**, TaskBot gợi ý bước tiếp theo dựa trên trạng thái hiện tại. Chọn **Phân tích với CLI** để mở terminal sau khi phân tích.
+
+Bản macOS 0.13.0 được đóng gói ở chế độ release, ưu tiên GPU qua wgpu và có bộ dựng dự phòng tiny-skia. Khi cửa sổ chính mất tiêu điểm, bot dừng chuyển động nhưng vẫn nhận kết quả từ tiến trình nền. Dùng Tab và Shift+Tab để chuyển ô. Từ màn hình chào, chọn Kết nối ClickUp, nhập token cá nhân và nhấn Enter. Nếu có nhiều Workspace, chọn một tên trong danh sách rồi nhấn Kết nối.
+
+Chạy `cargo run --release --features gpu -- --ui-benchmark` để đo số lần dựng biểu tượng trong 9 giây trên cửa sổ riêng không truy cập SQLite hay ClickUp. Phép đo này không đếm số khung được màn hình vật lý hiển thị.
+
+
+Mèo máy THS chớp mắt, vẫy đuôi, nhìn theo con trỏ trong cửa sổ và từ từ nhìn về giữa khi con trỏ rời cửa sổ. Bấm vào mèo để thấy mèo cười khi bật chuyển động. Xanh dương báo sẵn sàng, xanh lá báo hoàn tất, vàng báo cần thao tác, tím báo chờ phản hồi hoặc kiểm tra. Nút **Tắt chuyển động** trên thanh trên cùng dừng hoạt ảnh và ghi nhớ lựa chọn khi mở lại ứng dụng.
+
+Bản vá cục bộ trong vendor/iced_tiny_skia áp dụng cùng một phép biến đổi cho vùng cắt và đường vẽ Canvas trên màn hình 1× và Retina. Tệp docs/taskbot.gif được xuất từ mã vẽ của ứng dụng bằng cargo test export_bot -- --ignored.
+
+## Chi tiết task
+
+Danh sách bên trái nhóm theo dự án ClickUp. Bấm tên dự án để thu gọn. Tìm kiếm mở các nhóm có kết quả. **Ưu tiên** đưa task đang chạy, lỗi và việc cần phản hồi lên đầu, sau đó xét hạn và ID. Có thể đổi sang **Hạn gần**, **Tên A–Z** hoặc **ID**.
+
+
+Chọn task để mở **Tổng quan**. Tiêu đề, trạng thái và các tab luôn nằm ở đầu khung khi cuộn. Các nút thực thi và duyệt nằm dưới cùng.
+
+| Tab | Nội dung |
+| --- | --- |
+| Tổng quan | Yêu cầu rút gọn, câu hỏi cho tester, tiến trình hoặc kết quả và bước tiếp theo |
+| Phân tích | Báo cáo Markdown và nút cập nhật từ chat |
+| Ghi chú | Nội dung riêng cho Agent. Dấu * báo bản nháp chưa lưu, dấu • báo đã có ghi chú |
+| ClickUp | Ngày tạo, mô tả đầy đủ, trạng thái, bình luận, tệp và người theo dõi |
+| Nhật ký | Hoạt động Claude, kết quả đầy đủ, đường dẫn mã nguồn, nhánh gốc, nhánh task và lịch sử xử lý |
+
+![Tổng quan task](docs/analysis-chat.png)
+
+## Terminal macOS
+
+Mỗi cửa sổ TaskBot hỗ trợ tối đa 4 phiên Claude CLI tương tác. Từ terminal, bấm **+ Task** để trở về danh sách, chọn task khác rồi mở terminal của task đó. **+ CLI** mở một phiên riêng trong thư mục bạn chọn. Bấm **Terminal · N** trên thanh chính để xem lại các phiên.
+
+**Lưới** tự chia màn hình theo số phiên. Bấm vào ô để nhập, viền xanh cho biết ô đang nhận bàn phím. Chọn số ô để phóng to. Muốn dừng riêng một phiên, chọn số ô rồi bấm **Dừng phiên**. Bấm **Công việc** để giữ các phiên chạy nền. Thoát ứng dụng sẽ đóng các terminal.
+
+Các phiên tương tác chạy song song. TaskBot vẫn xử lý lần lượt các lệnh tự động như phân tích, kiểm thử và build. Dừng phiên của task trước khi chạy lại tác vụ tự động trên chính task đó.
+
+Chọn **Terminal** trên thanh chính rồi chọn thư mục để mở một phiên Claude Code độc lập. Claude làm việc trực tiếp trong thư mục bạn chọn. Phiên riêng không tự cập nhật task hoặc ClickUp. Để tiếp tục phiên của một task, chọn **Mở terminal** trong chi tiết task.
+
+TaskBot nhúng SwiftTerm 1.99.6 trực tiếp vào cửa sổ AppKit. Claude CLI chạy trong PTY. SwiftTerm xử lý bàn phím, chọn văn bản, cuộn và thay đổi kích thước. Kéo chọn rồi nhấn ⌘C để sao chép, ⌘V để dán, ⌘+ và ⌘− để chỉnh cỡ chữ. Lượt phân tích và thực thi tự động vẫn hiển thị nhật ký sự kiện cho đến khi chuyển sang phiên tương tác.
+
+Bản macOS cần macOS 14 trở lên. Khi biên dịch cần Swift 6.2 và Xcode Command Line Tools. Mã nguồn SwiftTerm, phiên bản và giấy phép được đặt trong `vendor/SwiftTerm`. Kiểm tra nhập xuất native bằng `cargo run --features gpu -- --check-embedded-terminal` và kiểm tra màn hình mở Claude bằng `cargo run --features gpu -- --check-embedded-claude`.
+
+## Terminal khi phân tích
+
+Trong Tổng quan, chọn **Phân tích với CLI** để tạo phiên cho task mới hoặc báo cáo cũ. Thao tác này dùng Claude CLI cho lần phân tích đó, kể cả khi dự án mặc định quét cục bộ. Trong lúc chạy, **Xem trực tiếp** hiển thị đầu ra CLI. Chọn **Chat khi xong** để mở terminal khi Claude trả kết quả. Với phiên đã lưu, chọn **Mở terminal** để chat và **Cập nhật từ chat** sau khi thoát để đưa nội dung mới vào báo cáo. Terminal phân tích tắt các công cụ sửa mã. Claude CLI có thể lưu ngữ cảnh, tệp và ghi chú trong lịch sử phiên trên máy.
+
+**Phân tích và làm nếu rõ** dùng Claude cho task đã chọn rồi chuyển thẳng sang thực thi nếu mục tiêu đủ rõ và các kiểm tra khởi chạy đều đạt. Nếu còn quyết định nghiệp vụ quan trọng, Claude được yêu cầu chỉ hỏi một câu. Thiếu từ khóa khớp hoặc tên tệp không cản trở thực thi. **Phân tích lại** chỉ cập nhật báo cáo theo cấu hình dự án.
+
+
+
+## Chat trực tiếp khi thực thi
+
+Trong chi tiết task, chọn **Mở terminal** để tiếp tục phiên lập trình Claude Code trong chính thư mục Git của task. Trong lúc tự động thực thi, chọn **Mở sau lượt này** và giữ màn hình task đó mở. TaskBot chờ lượt tự động kết thúc, gồm cả các bước kiểm tra đã cấu hình. **Hủy chờ** bỏ yêu cầu. Khi chưa có phiên lập trình, đang chờ tester hoặc đã chuyển sang build, gửi APK hay đóng task, terminal không khả dụng.
+
+Gõ trực tiếp rồi nhấn Enter, dùng các phím mũi tên để chọn, Esc để hủy, ⌘V để dán và Ctrl+C để ngắt. Gõ `/exit` để thoát Claude hoặc chọn **Dừng phiên**. Terminal dùng quyền tương tác của Claude CLI. Kiểm tra yêu cầu cấp quyền trước khi xác nhận. Nội dung terminal hiển thị trực tiếp, có thể chứa dữ liệu riêng tư.
+
+Mở terminal đưa task về bước thực thi và bỏ kết quả kiểm tra cũ ngay cả khi bạn chỉ chat. Khi quay lại, chọn **Tiếp tục và kiểm tra lại** để Agent kiểm tra thay đổi trước khi duyệt. Khi quay về danh sách, TaskBot tiếp tục đồng bộ tự động. Lịch sử hội thoại do Claude CLI quản lý.
+
+
+
+## Theo dõi phiên Claude
+
+Chọn **Nhật ký** trong task đang chạy để xem **Claude · Trực tiếp**. Khung này hiển thị nội dung Claude CLI phát ra, trích đoạn được chọn khi phân tích, thao tác đọc và sửa tệp, lệnh cùng kết quả. Dòng đỏ và xanh là trích đoạn thay đổi Agent yêu cầu, hãy xem trạng thái công cụ để biết thao tác thành công hay thất bại. Phần phân tích dùng mẫu mã do TaskBot chọn và có thể chỉ có báo cáo khi Claude trả kết quả.
+
+Chọn **Thu gọn** hoặc **Xem chi tiết** để đóng và mở lại. Mỗi task giữ tối đa 160 sự kiện gần nhất trong bộ nhớ đến khi thoát app. Nội dung dài được rút gọn. TaskBot lọc một số mẫu thông tin nhạy cảm, nhưng mã và đầu ra lệnh vẫn có thể chứa dữ liệu riêng tư. Nhật ký này không được đăng lên ClickUp.
+
+![Minh họa phiên lập trình](docs/session.png)
+
+## Đọc báo cáo phân tích
+
+Mục **Cho tester** trong **Tổng quan** hiển thị bản nháp ngắn với tối đa một câu hỏi nghiệp vụ cho báo cáo AI mới. **Sao chép** lấy tiêu đề task và nội dung bản nháp vào clipboard. Hãy đọc lại trước khi gửi. TaskBot không tự đăng bản nháp này lên ClickUp.
+
+Khi task ở trạng thái **Cần bổ sung** hoặc **Sẵn sàng**, chọn **Hỏi tester** cạnh **Sao chép**. Kiểm tra bản nháp và người nhận, nhập ID ClickUp của tester nếu chưa có, rồi chọn **Gửi cho tester**. Bot đăng câu hỏi dưới dạng bình luận giao cho tester, giữ nguyên mô tả task và không đính kèm ghi chú riêng. Khi đồng bộ được phản hồi, bạn có thể đọc và phân tích lại.
+
+Để nhập ghi chú có dấu trên macOS, chọn bộ gõ tiếng Việt Telex hoặc VNI.
+
+Tab **Phân tích** hiển thị Markdown gồm tiêu đề, danh sách, chữ nhấn mạnh và mã nội dòng.
+
+Khi phân tích bằng Claude CLI, hai phần được tạo cùng lúc. Với báo cáo cũ, ứng dụng tìm câu hỏi trong các mục cần làm rõ hoặc dùng mẫu gợi ý nếu không tìm thấy. Không cần chạy lại để xem báo cáo cũ.
+
+## Claude CLI
+
+Đăng nhập Claude Code bằng `claude auth login` và chọn tài khoản Claude.ai. TaskBot kiểm tra phiên qua `claude auth status --json` khi gọi Claude để phân tích, sửa mã và build APK. Không cần nhập API key Anthropic. TaskBot bỏ biến môi trường API key cho tiến trình Claude do ứng dụng mở và dừng nếu CLI báo phương thức xác thực khác. CLI tùy chỉnh vẫn dùng giao thức JSON riêng. Token ClickUp chỉ dùng cho ClickUp.
+
+## Agent theo giai đoạn
+
+Vào **Agent** để chọn vai trò và model Claude cho phân tích, lập trình, review, kiểm thử và build APK. **Dùng gợi ý** điền Opus, Sonnet, Opus, Sonnet, Haiku theo thứ tự trên và bật hai lượt kiểm tra độc lập. Chỉ **Lưu cấu hình** mới áp dụng cho các dự án. Các task đã bắt đầu giữ cấu hình tại thời điểm thực thi. Mặc định model do CLI chọn và hai lượt kiểm tra độc lập tắt để tránh tăng mức sử dụng ngoài ý muốn.
+
+**Chọn .md** nhập nội dung hướng dẫn từ tệp tin cậy, tối đa 32 KB. Bản sao hướng dẫn được lưu cục bộ và gửi cho Claude khi chạy bước đó. Không đặt thông tin bí mật trong tệp. TaskBot bỏ phần YAML đầu tệp để kiểm soát riêng model và công cụ. Chọn lại tệp nếu sửa nội dung. Phân tích dùng hướng dẫn hệ thống với công cụ tắt. Các bước còn lại dùng Agent được định nghĩa bằng `--agents` và chọn bằng `--agent`.
+
+Phân tích và lập trình lưu ID riêng cho từng task. Phân tích chuyển báo cáo cho lập trình. Review và QA chạy phiên riêng trên cùng worktree, nhận yêu cầu và kết quả các bước trước. Nếu đánh giá không đạt, task chờ chỉ thị. Nếu CLI lỗi, task dừng ở bước đó để thử lại. Kiểm thử theo tài khoản vẫn chạy riêng. Phân tích AI và build APK phụ thuộc cấu hình dự án. CLI JSON tùy chỉnh giữ luồng cũ.
+
+![Cấu hình Agent gợi ý](docs/agents.png)
+
+## Kết nối và liên kết
+
+1. Mở **Liên kết dự án**. Nhập token ClickUp cá nhân. Khi đã kết nối, chọn Đổi token để thay thế token nếu cần. TaskBot tự lấy danh sách Workspace và tự chọn nếu chỉ có một. Khi cập nhật token, ứng dụng giữ nguyên Workspace đã liên kết. Token chỉ được lưu vào kho hệ điều hành khi đồng bộ thành công. Thử với workspace kiểm thử trước. Một hồ sơ ứng dụng hỗ trợ một tài khoản và workspace.
+2. Chọn List từ các task đã đồng bộ, sau đó chọn thư mục gốc Git có ít nhất một commit. Trong **Nâng cao** có tùy chọn liên kết theo ID, cấu hình CLI, build Android và kiểm thử. Bot tự tìm Claude ở các vị trí cài đặt thông dụng. Nếu cần, chọn CLI tin cậy trước khi thực thi.
+3. Bot đọc lại nhánh Git khi bắt đầu task và tạo worktree từ commit của nhánh đó. Agent tự đọc tài liệu và mã trong worktree. Thay đổi chưa commit ở thư mục gốc không đi theo worktree.
+4. **Lưu liên kết** kích hoạt phân tích các task phù hợp đang chờ. Chọn **Danh sách Task** để xem báo cáo hoặc lọc **Cần tôi xử lý**. Đồng bộ chi tiết khoảng 2 phút một lần khi rảnh hoặc sớm hơn khi phát hiện cập nhật. Khi mất kết nối, kiểm tra thời điểm đồng bộ thành công tại chân cửa sổ.
+
+### Tester và trạng thái từng task
+
+Bot lấy các trạng thái từ List hiện tại của task. Chọn **Xem trạng thái ClickUp** để chọn riêng trạng thái bắt đầu và hoàn tất. Nếu không xác định được cặp trạng thái rõ ràng, bot dừng trước khi chạy và yêu cầu chọn. Bot không sửa deadline.
+
+Khi gửi câu hỏi, bot dùng trường người dùng Tester, QA hoặc Người kiểm thử nếu xác định được đúng một người khác tài khoản đang kết nối. Nếu thiếu người nhận hoặc cần đổi, nhập ID trên chính task trước khi gửi. Bot không tự gán người tạo task.
+
+## Build APK bằng Agent
+
+Trong **Liên kết dự án → Nâng cao**, bật **Build và gửi APK lên ClickUp khi duyệt xong**. Chọn thư mục đầu ra bên trong kho Git hoặc giữ gợi ý nếu thư mục chưa tồn tại. Ví dụ, Android thường dùng `app/build/outputs/apk/debug` và Flutter dùng `build/app/outputs/flutter-apk`. Với liên kết cũ, bot giữ thư mục cha của tệp APK và bỏ lệnh build đã lưu.
+
+Khi bạn bấm **Build và gửi APK**, Agent chạy trong worktree của task, tự chọn công cụ và biến thể. CLI tùy chỉnh nhận JSON có `action=build_apk`, `apk_dir`, `id`, `instruction` và trả JSON có `status` là `built` hoặc `error` cùng `message`. Cần SDK, quyền chạy công cụ và các phụ thuộc phù hợp trên máy.
+
+TaskBot so sánh tên, thời gian sửa và kích thước các APK trước và sau build. Khi có đúng một tệp mới hoặc thay đổi, bot kiểm tra cấu trúc ZIP, sự hiện diện của AndroidManifest.xml và SHA-256 trước khi gửi. Đây chưa phải kiểm tra chữ ký hay khả năng cài đặt. Nếu có nhiều bản, chọn thư mục hẹp hơn ngay trong task và thử lại. Bot chỉ đóng task khi ClickUp xác nhận tệp đính kèm.
+
+## Tài khoản và kiểm thử theo vai trò
+
+Chọn một tệp thực thi kiểm thử đáng tin cậy bên ngoài repo ở ô **Bộ test theo role**, lưu liên kết rồi mở **Tài khoản test**. Mỗi vai trò có một tên riêng. Nhập lại cùng tên để cập nhật. Gỡ tài khoản bằng nút Xóa và xác nhận. Cần xóa tài khoản trước khi gỡ liên kết. Chỉ dùng tài khoản staging có quyền tối thiểu.
+
+Bộ test chạy trong worktree của task, nhận một đối tượng JSON qua stdin với ba trường `role`, `username`, `password`. Bộ test phải tự đăng nhập và kiểm tra đúng quyền, trả mã 0 nếu thành công và khác 0 nếu không đạt. Không ghi dữ liệu đầu vào ra file hoặc log. Ứng dụng bỏ qua stdout và stderr của bộ test. Thông tin đăng nhập không đi qua tham số lệnh hay JSON của agent. Tệp thực thi được kiểm tra SHA-256 trước khi lấy bí mật. Nếu thay đổi bộ test, kiểm tra rồi lưu lại cho task mới. Với phiên đang chạy, khôi phục đúng bản đã duyệt.
+
+Dữ liệu tài khoản được lưu trong kho bí mật hệ điều hành. SQLite chứa cấu hình, dữ liệu task, bình luận, đầu ra CLI và nhật ký không mã hóa. Trên macOS, dữ liệu ở ~/Library/Application Support/TaskBotTHS. Không đưa bí mật vào mô tả, bình luận, log hay Markdown. Bộ lọc mẫu không thể phát hiện mọi loại bí mật. CLI và bộ test chạy với quyền người dùng. Worktree không cô lập mã độc.
+
+Ví dụ Markdown
+
+    ## Vai trò
+    QA đọc báo cáo. Finance duyệt báo cáo. Kiểm tra cả trường hợp bị từ chối.
+    ## Kiểm thử
+    Chạy kiểm thử phân quyền trên staging. Báo rõ các case đã chạy.
+    ## Review
+    Kiểm tra diff, quyền truy cập, tương thích dữ liệu và lỗi hồi quy.
+
+## Phân tích và thực thi
+
+- Mặc định quét tệp nguồn cục bộ bằng từ khóa, giới hạn 500 KB mỗi tệp, cần người dùng kiểm tra nghiệp vụ. Bật **Phân tích với Claude CLI** cho từng dự án để gửi ngữ cảnh, ghi chú, yêu cầu và tối đa 6 trích đoạn mã cho Claude CLI. Phân tích dùng `--safe-mode`, tắt công cụ và lưu ID phiên phân tích. Không tự chuyển sang quét từ khóa nếu Claude gặp lỗi.
+- **Thông tin bổ sung của tôi** cho phép nhập nhiều dòng trước khi thực thi. **Lưu riêng** lưu vào SQLite trên máy. **Lưu và phân tích lại** lưu trước rồi phân tích với thông tin mới. Nếu phân tích lỗi, ghi chú vẫn còn. Khi dùng Claude, ghi chú được truyền cho Agent. TaskBot không nối nội dung này vào mô tả ClickUp. Khi Agent đặt câu hỏi, nhập câu trả lời riêng và chọn **Trả lời Agent và tiếp tục** để tiếp tục phiên thay vì gửi câu hỏi lên ClickUp.
+- **Thực thi** giữ nguyên hạn ClickUp, tạo worktree, yêu cầu ClickUp xác nhận trạng thái rồi khởi chạy CLI. CLI nhận mô tả, ghi chú, báo cáo, tên vai trò, các bình luận đã lọc và tệp được hỗ trợ khi dùng Claude CLI. Claude Code chạy ở chế độ acceptEdits. CLI có thể dùng dịch vụ bên ngoài. Chỉ cấu hình dự án và lệnh tin cậy.
+- **Chờ kỹ thuật** nhận chỉ thị trực tiếp. **Duyệt câu hỏi** cho phép xem nội dung trước khi gửi. Chỉ nhận phản hồi từ ID tester đúng luồng. Mặc định cần xác nhận thủ công. Tùy chọn tự tiếp tục áp dụng khi đồng bộ định kỳ hoặc nhấn Đồng bộ.
+- Khi CLI báo đã test và review, ứng dụng chạy thêm bộ test cho từng vai trò đã lưu. Không cấu hình vai trò thì chỉ có kết quả tự báo cáo của CLI. Xem diff tại worktree, kiểm tra bằng chứng test rồi **Hoàn tất** hoặc **Yêu cầu sửa tiếp**. Không tự merge, push hay xóa worktree.
+- Với Android, chỉ đóng task sau khi build tệp mới và xác nhận ID đính kèm. Quy tắc ước lượng nội bộ hiện dùng mặc định thử nghiệm, chưa có bộ quy tắc riêng từng dự án.
+
+## Khôi phục
+
+Sau khi mở lại, lọc **Cần tôi xử lý**, kiểm tra tiến trình cũ đã dừng và worktree, sau đó tiếp tục bước đang dở. SQLite lưu bước hiện tại, hạn đọc từ ClickUp, câu trả lời, ID phiên Claude nếu CLI trả về và từng vai trò đã đạt. Phiên CLI bị dừng trước khi trả kết quả không thể khôi phục đầy đủ. Khi chưa rõ kết quả POST, chọn **Kiểm tra lại trên ClickUp**. Chỉ xác nhận chưa gửi sau khi đã đối chiếu thủ công. Bot sẽ kiểm tra lại trước khi mở khóa. Nếu không xác minh được, bot giữ trạng thái chờ. Không có bảo đảm gửi đúng một lần khi nhà cung cấp chưa trả dữ liệu nhất quán.
+
+## CLI tùy chỉnh và kiểm tra mã
+
+Tệp thực thi tên claude được dùng theo giao thức Claude Code. CLI khác nhận JSON qua stdin và trả một JSON duy nhất qua stdout, ví dụ
+
+    {"status":"review","message":"Kết quả theo vai trò và review","tests_passed":true,"reviewed":true}
+
+Dùng status tech hoặc business khi gặp vướng mắc. CLI tùy chỉnh nhận lại ngữ cảnh qua previous, answer và worktree. Cần Git, Rust stable. Chạy `cargo fetch --locked`, `cargo test --locked` và `cargo run --locked`. Đóng gói macOS bằng `sh package-macos.sh`. Windows dùng `cargo build --release --locked`. Bản Windows chưa được biên dịch hoặc chạy thử trên máy này.
+
+## Tệp và trao đổi trên ClickUp
+
+Khi phân tích, TaskBot lấy thông tin task, tối đa 10 bình luận mới và các luồng có phản hồi. Khi Claude thực thi hoặc tiếp tục phiên, ứng dụng lấy lại dữ liệu, ưu tiên luồng hỏi đáp với tester đã chọn. Tối đa 15 bình luận đã lọc được đưa vào ngữ cảnh. Phản hồi chỉ có tệp cũng được ghi nhận nếu đúng tester. Chế độ phân tích cục bộ chỉ lấy bình luận và tên tệp.
+
+Claude CLI nhận PNG, JPEG, GIF, WebP, PDF và tệp văn bản UTF-8 (TXT, MD, CSV, JSON, LOG). Tối đa 6 lượt tải, mỗi tệp 4 MiB, tổng 8 MiB, mỗi văn bản 64.000 byte. TaskBot kiểm tra máy chủ tệp HTTPS của ClickUp, không chuyển token API cho máy chủ tệp hoặc theo liên kết chuyển hướng. Tệp riêng tư yêu cầu xác thực, video và tệp chưa hỗ trợ có thể được bỏ qua. Xem từng kết quả tại **Trao đổi và tệp ClickUp**. “Đã gửi Claude” xác nhận nội dung đã chuyển qua CLI, không bảo đảm Claude hiểu mọi chi tiết.
+
+Tệp được chuyển qua stdin, không lưu nội dung nhị phân hay URL tải trong SQLite. Claude có thể lưu ngữ cảnh trong phiên lập trình. Bình luận, tên tệp và báo cáo vẫn lưu trên máy. Chỉ dùng trên dự án được phép gửi dữ liệu cho Claude. Không đưa thông tin bí mật vào tệp hoặc ảnh.
+
+Giao diện dùng [Be Vietnam Pro](https://github.com/google/fonts/tree/main/ofl/bevietnampro) ở ba độ đậm Regular, Medium và SemiBold. Phông chữ được nhúng trong ứng dụng theo [SIL Open Font License 1.1](assets/fonts/OFL.txt).

@@ -1,0 +1,415 @@
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+pub fn hash(s: &str) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(s.replace("\r\n", "\n").trim().as_bytes())
+    )
+}
+#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Project {
+    pub agents: crate::agents::Settings,
+    pub roles: Vec<String>,
+    pub runner: String,
+    pub runner_hash: String,
+    pub auto_reply: bool,
+    pub kind: String,
+    pub ai: bool,
+    pub id: String,
+    pub repo: String,
+    pub md: String,
+    pub branch: String,
+    pub agent: String,
+    pub tester: String,
+    pub active: String,
+    pub done: String,
+    pub apk_dir: String,
+    pub apk: String,
+}
+impl Project {
+    pub fn context(&self) -> Result<String> {
+        // New links let the agent inspect documentation inside its isolated worktree.
+        if self.md.is_empty() {
+            return Ok(String::new());
+        }
+        let raw = fs::read_to_string(&self.md)?;
+        safe_context(&raw)?;
+        Ok(raw)
+    }
+    pub fn validate(&self) -> Result<()> {
+        if !self.roles.is_empty() || !self.runner.is_empty() {
+            let r = Path::new(&self.runner);
+            ensure!(
+                r.is_absolute()
+                    && r.is_file()
+                    && !r
+                        .canonicalize()?
+                        .starts_with(Path::new(&self.repo).canonicalize()?),
+                "Chọn bộ test tin cậy bên ngoài kho Git"
+            );
+        }
+        ensure!(
+            valid_key(&self.id),
+            "Nhập List ID hoặc space:ID, folder:ID, field:ID:giá_trị"
+        );
+        ensure!(
+            Path::new(&self.repo).join(".git").exists(),
+            "Chọn thư mục gốc Git"
+        );
+        crate::android::validate(self)?;
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub enum Phase {
+    #[default]
+    Link,
+    Analyze,
+    Info,
+    Ready,
+    Start,
+    Run,
+    Audit,
+    Check,
+    Tech,
+    Question,
+    Wait,
+    Roles,
+    Review,
+    Build,
+    Upload,
+    Close,
+    Done,
+}
+use Phase::*;
+impl Phase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Link => "Chưa liên kết",
+            Analyze => "Chờ phân tích",
+            Info => "Cần bổ sung",
+            Ready => "Sẵn sàng",
+            Start => "Chuẩn bị",
+            Audit => "Agent review",
+            Check => "Agent kiểm thử",
+            Run => "Đang thực thi",
+            Tech => "Chờ kỹ thuật",
+            Question => "Duyệt câu hỏi",
+            Wait => "Chờ tester",
+            Roles => "Kiểm thử theo vai trò",
+            Review => "Chờ kiểm tra",
+            Build => "Build APK",
+            Upload => "Gửi APK",
+            Close => "Đang đóng",
+            Done => "Đã xong",
+        }
+    }
+}
+#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Job {
+    pub workflow: Workflow,
+    pub task_tester: String,
+    pub passed: Vec<String>,
+    pub verified_reply: bool,
+    pub session: String,
+    pub analysis_session: String,
+    pub analysis_scope: String,
+    pub digest: String,
+    pub inactive: bool,
+    pub clickup_listed: Option<bool>,
+    pub created_at: Option<u64>,
+    pub updated: String,
+    pub deadline: u64,
+    pub original_estimate: u64,
+    pub creator: String,
+    pub watchers: Vec<String>,
+    pub attachments: Vec<String>,
+    pub file_status: Vec<String>,
+    pub comments: Vec<String>,
+    pub keys: Vec<String>,
+    pub owner: String,
+    pub context_hash: String,
+    pub id: String,
+    pub title: String,
+    pub list: String,
+    pub group_name: String,
+    pub name: String,
+    pub desc: String,
+    pub remote: String,
+    pub note: String,
+    pub report: String,
+    pub tester_brief: String,
+    pub phase: Phase,
+    pub cfg: Option<Project>,
+    pub start: u64,
+    pub estimate: u64,
+    pub answer: String,
+    pub output: String,
+    pub question: String,
+    pub inquiry: Inquiry,
+    pub uploaded: String,
+    pub error: String,
+    pub log: Vec<String>,
+    pub revision: u64,
+    pub pending: String,
+}
+impl Job {
+    pub fn listed_on_clickup(&self) -> bool {
+        self.clickup_listed
+            .unwrap_or(!self.inactive && !matches!(self.phase, Done | Close))
+    }
+
+    pub fn step(&mut self, p: Phase) {
+        self.phase = p;
+        self.log.push(format!(
+            "{} · {}",
+            chrono::Local::now().format("%d/%m %H:%M:%S"),
+            p.label()
+        ));
+        self.revision += 1;
+    }
+    pub fn start(&mut self, p: Project, at: u64) -> Result<()> {
+        ensure!(self.phase == Ready && self.start == 0, "Phiên đã thay đổi");
+        self.start = at;
+        self.cfg = Some(p);
+        self.step(Start);
+        Ok(())
+    }
+    pub fn finish(&mut self) -> Result<()> {
+        ensure!(self.phase == Review, "Chưa được duyệt");
+        let p = self.cfg.as_ref().unwrap();
+        self.estimate = now().saturating_sub(self.start).max(60000);
+        self.step(if p.android() { Build } else { Close });
+        Ok(())
+    }
+    pub fn analyze(&mut self, p: &Project) -> Result<()> {
+        self.analyze_using(p, None)
+    }
+    pub fn analyze_using(&mut self, p: &Project, api: Option<&crate::api::Api>) -> Result<()> {
+        ensure!(
+            matches!(self.phase, Link | Analyze | Ready | Info),
+            "Đã bắt đầu"
+        );
+        let mut live = crate::analysis::Activity::new(&self.id);
+        let blocks = if !self.owner.is_empty() {
+            live.change("Đang tải trao đổi và tệp từ ClickUp");
+            let owned;
+            let api = match api {
+                Some(v) => v,
+                None => {
+                    owned = crate::api::Api::new()?;
+                    &owned
+                }
+            };
+            api.evidence(self, p.ai)?
+        } else {
+            vec![]
+        };
+        live.detail = format!(
+            "{} bình luận · {} tệp đã tải",
+            self.comments.len(),
+            blocks.len() / 2
+        );
+        live.change("Đang quét mã nguồn");
+        let context = p.context()?;
+        self.context_hash = hash(&context);
+        let request = format!(
+            "{} {} {} {}",
+            self.title,
+            self.desc,
+            self.note,
+            self.comments.join(" ")
+        );
+        let words: Vec<_> = request
+            .split_whitespace()
+            .filter(|w| w.chars().count() >= 4)
+            .take(40)
+            .map(str::to_lowercase)
+            .collect();
+        let root = Path::new(&p.repo);
+        let mut stack = vec![root.to_owned()];
+        let mut hits = vec![];
+        let mut count = 0;
+        while let Some(dir) = stack.pop() {
+            for f in fs::read_dir(dir)? {
+                let f = f?;
+                let path = f.path();
+                let ty = f.file_type()?;
+                if f.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                if ty.is_dir() {
+                    if !matches!(
+                        f.file_name().to_str(),
+                        Some("target" | "node_modules" | "build" | "vendor" | "dist")
+                    ) {
+                        stack.push(path)
+                    }
+                    continue;
+                }
+                if !ty.is_file()
+                    || !matches!(
+                        path.extension().and_then(|s| s.to_str()),
+                        Some(
+                            "rs" | "js"
+                                | "ts"
+                                | "tsx"
+                                | "jsx"
+                                | "kt"
+                                | "java"
+                                | "dart"
+                                | "py"
+                                | "php"
+                                | "swift"
+                                | "go"
+                                | "cs"
+                                | "vue"
+                                | "html"
+                                | "css"
+                                | "xml"
+                                | "cpp"
+                                | "rb"
+                        )
+                    )
+                    || f.metadata()?.len() > 500000
+                {
+                    continue;
+                }
+                if let Ok(body) = fs::read_to_string(&path) {
+                    count += 1;
+                    if count % 200 == 0 {
+                        live.files = count;
+                        live.matches = hits.len();
+                        live.send();
+                    }
+                    let body = body.to_lowercase();
+                    let score = words.iter().filter(|s| body.contains(*s)).count();
+                    if score > 0 {
+                        hits.push((score, path.strip_prefix(root)?.display().to_string()))
+                    }
+                }
+            }
+        }
+        live.files = count;
+        live.matches = hits.len();
+        live.change("Đang đối chiếu các tệp liên quan");
+        hits.sort_by(|a, b| b.cmp(a));
+        // Keyword matches rank excerpts only. A task can describe new functionality.
+        let ready = !self.desc.trim().is_empty()
+            || !self.note.trim().is_empty()
+            || !self.comments.is_empty()
+            || !blocks.is_empty()
+            || self.title.split_whitespace().count() >= 2;
+        if self.analysis_scope != crate::analysis::scope(self, p) {
+            self.analysis_session.clear();
+            self.analysis_scope.clear();
+        }
+        self.tester_brief.clear();
+        self.report = format!(
+            "### Đã đọc {count} tệp\n\n{}\n\n{}",
+            hits.iter()
+                .take(6)
+                .map(|(_, s)| format!("- `{s}`"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            if ready {
+                "Kiểm tra phạm vi trước khi chạy. Agent sẽ đọc mã và tài liệu trong Git."
+            } else {
+                "Bạn muốn thay đổi hành vi nào?"
+            }
+        );
+        let mut approved = ready;
+        if p.ai {
+            let (ok, report, brief) =
+                crate::analysis::inspect(self, p, &context, &hits, &mut live, blocks)?;
+            approved = ok;
+            self.report = report;
+            self.tester_brief = brief;
+            crate::evidence::delivered(self);
+        } else if !p.roles.is_empty() {
+            self.report += &format!("\nVai trò cần kiểm tra • {}", p.roles.join(", "));
+        }
+        self.step(if approved { Ready } else { Info });
+        self.log.push(format!(
+            "Phân tích • {} • {} tệp đã đọc • {} tệp khớp",
+            live.elapsed(),
+            live.files,
+            live.matches
+        ));
+        Ok(())
+    }
+}
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Data {
+    pub agents: crate::agents::Settings,
+    #[serde(skip)]
+    pub choices: Vec<Workspace>,
+    pub workspace_name: String,
+    pub synced: u64,
+    pub team: String,
+    pub me: String,
+    pub projects: Vec<Project>,
+    pub jobs: Vec<Job>,
+}
+
+pub fn safe_context(raw: &str) -> Result<()> {
+    let lower = raw.to_lowercase();
+    ensure!(!["password","passwd","mật khẩu","mat khau","api_key","api key","access_token","secret=","bearer ","private key","pk_"].iter().any(|term|lower.contains(term)),"Tệp .md có dấu hiệu chứa thông tin đăng nhập. Chỉ ghi tên vai trò và tham chiếu kho bí mật.");
+    Ok(())
+}
+
+pub fn valid_key(key: &str) -> bool {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    match key.split(':').collect::<Vec<_>>().as_slice() {
+        [n] | ["space" | "folder", n] => number(n),
+        ["field", k, v] => !k.is_empty() && !v.is_empty(),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+}
+impl std::fmt::Display for Workspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} · {}", self.name, self.id)
+    }
+}
+
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+pub struct Workflow {
+    pub active: Vec<String>,
+    pub done: Vec<String>,
+}
+#[derive(Default, Clone, Debug)]
+pub struct TaskOptions {
+    pub active: String,
+    pub done: String,
+    pub tester: String,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Inquiry {
+    pub tag: String,
+    pub tester: String,
+    pub thread: String,
+    pub reply: String,
+}

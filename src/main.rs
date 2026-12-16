@@ -1,0 +1,3890 @@
+mod android;
+mod bot;
+mod claude;
+mod clickup_watch;
+mod pet;
+mod style;
+use style::{BOLD, CYAN, FG, ROSE, STEEL, SUB};
+mod agents;
+mod analysis;
+#[cfg(target_os = "macos")]
+mod native_terminal;
+mod report;
+mod roles;
+mod session;
+mod terminal;
+use iced::widget::column;
+mod api;
+mod engine;
+mod evidence;
+mod model;
+use engine::*;
+use iced::{
+    widget::*,
+    Element,
+    Length::{Fill, FillPortion},
+    Subscription, Theme,
+};
+use model::{Phase::*, *};
+use std::{
+    collections::HashMap,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+fn main() -> iced::Result {
+    #[cfg(target_os = "macos")]
+    pet::prepare(false);
+    iced::daemon("TaskBot THS", dispatch, pet::draw)
+        .font(style::FONTS[0])
+        .font(style::FONTS[1])
+        .font(style::FONTS[2])
+        .default_font(style::BODY)
+        .theme(|_, _| style::theme())
+        .style(|_, _| iced::daemon::Appearance {
+            background_color: iced::Color::TRANSPARENT,
+            text_color: FG,
+        })
+        .subscription(|a| {
+            Subscription::batch([tick(a), iced::window::close_events().map(Msg::Closed)])
+        })
+        .antialiasing(true)
+        .run_with(pet::start)
+}
+fn tick(a: &App) -> Subscription<Msg> {
+    #[cfg(target_os = "macos")]
+    if a.terminal.is_some() {
+        return iced::time::every(Duration::from_millis(16)).map(|_| Msg::Tick);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if a.terminal.is_some() {
+        return Subscription::batch([
+            iced::time::every(Duration::from_millis(33)).map(|_| Msg::Tick),
+            iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    text,
+                    ..
+                }) => terminal::key(key, modifiers, text.map(|s| s.to_string())),
+                iced::Event::Window(iced::window::Event::Resized(s)) => Some(Msg::Size(s)),
+                iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) => {
+                    Some(Msg::ScrollTerm(match delta {
+                        iced::mouse::ScrollDelta::Lines { y, .. } => (y * 3.) as i32,
+                        iced::mouse::ScrollDelta::Pixels { y, .. } => (y / 12.).round() as i32,
+                    }))
+                }
+                _ => None,
+            }),
+        ]);
+    }
+    let frame = if a.motion && a.pet.floating.is_some() {
+        Some(
+            if a.pet
+                .activity
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(4))
+            {
+                33
+            } else {
+                42
+            },
+        )
+    } else if a.motion && a.focused {
+        Some(16)
+    } else {
+        None
+    };
+    let update_interval = if !a.parked.is_empty() {
+        80
+    } else if a.busy {
+        160
+    } else {
+        250
+    };
+
+    Subscription::batch([
+        if a.pet.floating.is_some() {
+            iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. }) => Some(Msg::PetActive),
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        },
+        frame.map_or_else(Subscription::none, |interval| {
+            iced::time::every(Duration::from_millis(interval)).map(|_| Msg::Frame)
+        }),
+        iced::time::every(Duration::from_millis(update_interval)).map(|_| Msg::Tick),
+        iced::event::listen_with(|event, status, _| match event {
+            iced::Event::Window(iced::window::Event::Resized(s)) => Some(Msg::Size(s)),
+            iced::Event::Window(iced::window::Event::Focused) => Some(Msg::Focus(true)),
+            iced::Event::Window(iced::window::Event::Unfocused) => Some(Msg::Focus(false)),
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
+                modifiers,
+                ..
+            }) if status == iced::event::Status::Ignored => Some(Msg::Tab(modifiers.shift())),
+            _ => None,
+        }),
+    ])
+}
+fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
+    #[cfg(target_os = "macos")]
+    if matches!(msg, Msg::Tick) && a.status == "notification-check" {
+        a.status = "Đang kiểm tra banner macOS".into();
+        pet::prepare(true);
+        a.pet.announce(1);
+    }
+    if matches!(msg, Msg::Tick) && a.terminal.is_none() {
+        if let Some(id) = a
+            .pending_notice
+            .as_ref()
+            .filter(|id| a.data.jobs.iter().any(|job| &job.id == *id))
+        {
+            return dispatch(a, Msg::PetRead(id.clone(), None));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(msg, Msg::Tick)
+        && !a.data.team.is_empty()
+        && a.terminal.as_ref().is_none_or(|terminal| terminal.mounted)
+    {
+        if let Some(selection) = pet::take_selection() {
+            update(a, Msg::TermList);
+            a.watching = None;
+            if selection != "*" {
+                let (id, key) = selection
+                    .split_once('#')
+                    .map_or((selection.as_str(), None), |(id, key)| {
+                        (id, key.parse().ok())
+                    });
+                return dispatch(a, Msg::PetRead(id.to_owned(), key));
+            }
+            a.pet.expanded = true;
+            return focus_task_window(a);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(term) = a.terminal.as_ref() {
+        if matches!(msg, Msg::Paste) {
+            return iced::clipboard::read().map(|s| Msg::Pasted(s.unwrap_or_default()));
+        }
+        if matches!(msg, Msg::CopyScreen) {
+            return iced::clipboard::write(term.contents());
+        }
+    }
+    #[cfg(debug_assertions)]
+    if a.status == "pet-test" && matches!(msg, Msg::Tick) {
+        let t = a.epoch.elapsed().as_millis();
+        if t > 12600 {
+            assert_eq!(a.selected, "demo");
+            assert!(a.pet.floating.is_none() && a.pet.alerts.is_empty());
+            eprintln!("pet restored");
+            return iced::exit();
+        }
+        if t > 11400 && a.pet.floating.is_some() {
+            let key = a.pet.alerts[0].key;
+            return dispatch(a, Msg::PetRead("demo".into(), Some(key)));
+        }
+        if t > 650 && a.pet.floating.is_none() && !a.pet.alerts.is_empty() {
+            let open = pet::shrink(a);
+            a.pet.show_bubble(Instant::now());
+            return open;
+        }
+    }
+    match &msg {
+        Msg::Shrink => return pet::shrink(a),
+        Msg::Restore => return pet::restore(a),
+        Msg::PetOpened(id) if a.pet.floating == Some(*id) => return pet::opened(a, *id),
+        #[cfg(not(target_os = "macos"))]
+        Msg::DragPet => {
+            if let Some(id) = a.pet.floating {
+                return iced::window::drag(id);
+            }
+        }
+        Msg::Closed(id) if Some(*id) == a.pet.main => return iced::exit(),
+        Msg::Closed(id) if Some(*id) == a.pet.floating => return pet::restore(a),
+        Msg::PetInbox => {
+            a.watching = None;
+            a.pet.expanded = true;
+            return focus_task_window(a);
+        }
+        Msg::PetRead(id, key) => {
+            if let Some(key) = key {
+                a.pet.read_alert(id, *key);
+            }
+            a.watching = None;
+            if !a.data.jobs.iter().any(|job| job.id == *id) && a.watch.is_some() {
+                a.pending_notice = Some(id.clone());
+                a.pet.expanded = true;
+                if let Some(watch) = a.watch.as_mut() {
+                    watch.needs_import = true;
+                }
+                return focus_task_window(a);
+            }
+            a.pending_notice = None;
+            a.pet.expanded = false;
+            a.links = false;
+            a.setup = false;
+            a.editing_agents = None;
+            a.show_accounts = false;
+            a.filter = "Tất cả".into();
+            a.scope_key.clear();
+            a.query.clear();
+            a.collapsed.clear();
+            update(a, Msg::Select(id.clone()));
+            return iced::Task::batch([
+                focus_task_window(a),
+                scrollable::snap_to(
+                    scrollable::Id::new("details"),
+                    scrollable::RelativeOffset::START,
+                ),
+            ]);
+        }
+        _ => (),
+    }
+    if let Msg::CopyCliCommand(command) = msg {
+        return iced::clipboard::write(command.to_owned());
+    }
+    if matches!(msg, Msg::CopyBrief) {
+        if let Some(job) = a.data.jobs.iter().find(|j| j.id == a.selected) {
+            let body = format!("{}\n\n{}", job.title, a.preview.brief);
+            a.preview.copied = true;
+            return iced::clipboard::write(body);
+        }
+    }
+    if matches!(msg, Msg::Setup) {
+        update(a, msg);
+        return text_input::focus(text_input::Id::new("token"));
+    }
+    if let Msg::Tab(reverse) = msg {
+        return if reverse {
+            focus_previous()
+        } else {
+            focus_next()
+        };
+    }
+    let project_changed = matches!(&msg, Msg::TaskScope(_));
+    let reset = matches!(
+        msg,
+        Msg::Go(Action::Scan(_) | Action::Note(_, _, _, true))
+            | Msg::Go(Action::ScanChat(_))
+            | Msg::Page(_)
+            | Msg::Select(_)
+            | Msg::TaskTab(_)
+            | Msg::Edit(_)
+            | Msg::Accounts
+    );
+    let links = a.links;
+    let previous_slot = a.terminal.as_ref().map(|t| t.slot);
+    update(a, msg);
+    #[cfg(target_os = "macos")]
+    if a.terminal
+        .as_ref()
+        .is_some_and(|t| Some(t.slot) != previous_slot)
+    {
+        let term = a.terminal.as_ref().unwrap();
+        if !term.mounted {
+            let caption = if let Some(j) = a.data.jobs.iter().find(|j| j.id == term.id) {
+                format!(
+                    "{}   /   {}   ·   {}",
+                    excerpt(&group_title(j, &a.data), 26),
+                    term.id,
+                    term.title
+                )
+            } else {
+                term.title.clone()
+            };
+            let mount = native_terminal::mount(term.slot, caption);
+            return pet::restore(a).chain(mount);
+        }
+    }
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    if std::env::args().any(|v| v == "--check-embedded-terminal" || v == "--check-embedded-claude")
+    {
+        if a.terminal.as_ref().is_some_and(|t| t.mounted) && native_terminal::smoke() {
+            if std::env::args().any(|v| v == "--check-embedded-terminal") {
+                if a.parked.len() < 3 {
+                    update(a, Msg::TermList);
+                    let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
+                    cmd.args(["-c",r#"printf 'READY\n'; read -r line; printf 'Confirmed: %s\n' "$line"; read -r line"#]);
+                    let (tx, rx) = mpsc::channel();
+                    tx.send(
+                        terminal::Terminal::spawn(
+                            cmd,
+                            &format!("T{}", a.parked.len()),
+                            "SwiftTerm",
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    a.terminal_rx = rx;
+                    return iced::Task::none();
+                }
+                update(a, Msg::TermList);
+                assert_eq!(a.parked.len(), 4);
+                update(a, Msg::OpenTerm("T2".into()));
+                assert!(a.zoom && a.terminal.as_ref().unwrap().slot == 2);
+                update(a, Msg::EndTerm(true));
+                assert!(!a.zoom && a.parked.len() == 2);
+                eprintln!("4 PTYs: layout, zoom, restore and close passed");
+            }
+            eprintln!("SwiftTerm native round trip passed");
+            return iced::exit();
+        }
+        if a.epoch.elapsed() > Duration::from_secs(8) {
+            panic!("Native terminal check failed: {}", a.status)
+        }
+    }
+    if a.benchmark && a.epoch.elapsed() >= Duration::from_secs(9) {
+        eprintln!(
+            "TaskBot UI check: {} pet draws in {:.2}s",
+            bot::FRAMES.load(std::sync::atomic::Ordering::Relaxed),
+            a.epoch.elapsed().as_secs_f64()
+        );
+        eprintln!(
+            "Focused animation: {} ticks over {:.2}s",
+            a.active_ticks,
+            a.active_time.as_secs_f64()
+        );
+        return iced::exit();
+    }
+    if project_changed {
+        return iced::Task::batch(["details", "task-list"].map(|id| {
+            scrollable::snap_to(scrollable::Id::new(id), scrollable::RelativeOffset::START)
+        }));
+    }
+    if reset || links != a.links {
+        return scrollable::snap_to(
+            scrollable::Id::new("details"),
+            scrollable::RelativeOffset::START,
+        );
+    }
+    iced::Task::none()
+}
+
+fn focus_task_window(a: &mut App) -> iced::Task<Msg> {
+    if a.pet.floating.is_some() {
+        pet::restore(a)
+    } else {
+        a.pet
+            .main
+            .map_or_else(iced::Task::none, iced::window::gain_focus)
+    }
+}
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskTab {
+    #[default]
+    Overview,
+    Analysis,
+    Notes,
+    ClickUp,
+    History,
+}
+struct App {
+    pet: pet::Pet,
+    watch: Option<clickup_watch::Watch>,
+    pending_notice: Option<String>,
+    tab: TaskTab,
+    preview: report::Preview,
+    parked: Vec<terminal::Terminal>,
+    zoom: bool,
+    terminal: Option<terminal::Terminal>,
+    terminal_rx: mpsc::Receiver<terminal::Terminal>,
+    watching: Option<String>,
+    queued: Option<String>,
+    size: iced::Size,
+    activity: Option<analysis::Activity>,
+    sessions: HashMap<String, session::History>,
+    events: mpsc::Receiver<analysis::Activity>,
+    focused: bool,
+    benchmark: bool,
+    setup: bool,
+    connecting: bool,
+    motion: bool,
+    t: f32,
+    epoch: Instant,
+    last_frame: Instant,
+    active_time: Duration,
+    active_ticks: u32,
+    failure: bool,
+    data: Data,
+    tx: mpsc::Sender<Action>,
+    rx: mpsc::Receiver<(Data, String, bool)>,
+    busy: bool,
+    status: String,
+    last: Instant,
+    selected: String,
+    form: Project,
+    links: bool,
+    scope_key: String,
+    filter: String,
+    order: &'static str,
+    collapsed: std::collections::HashSet<String>,
+    query: String,
+    drafts: HashMap<String, String>,
+    notes: HashMap<String, text_editor::Content>,
+    chosen: Option<Workspace>,
+    token: String,
+    role: String,
+    username: String,
+    pass: String,
+    project_filter: String,
+    confirm: String,
+    editing_agents: Option<agents::Settings>,
+    advanced: bool,
+    options: HashMap<String, TaskOptions>,
+    show_accounts: bool,
+    edit_token: bool,
+    other_query: String,
+}
+fn init() -> (App, iced::Task<Msg>) {
+    #[cfg(target_os = "macos")]
+    if std::env::args().any(|arg| arg == "--check-desktop-notification") {
+        let mut a = empty(mpsc::channel().0, mpsc::channel().1);
+        a.busy = false;
+        a.status = "notification-check".into();
+        a.pet.add_alerts(vec![pet::Alert::new(
+            "demo".into(),
+            pet::Change::Status("Testing".into()),
+            "Task thử thông báo macOS".into(),
+            "Kiểm tra cục bộ".into(),
+        )]);
+        return (a, iced::Task::none());
+    }
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|v| v == "--check-pet") {
+        let mut a = empty(mpsc::channel().0, mpsc::channel().1);
+        a.busy = false;
+        a.data.team = "demo".into();
+        a.data.jobs.push(Job {
+            id: "demo".into(),
+            title: "Kiểm tra giao diện thông báo".into(),
+            name: "TaskBot THS".into(),
+            ..Default::default()
+        });
+        a.pet.add_alerts(vec![pet::Alert::new(
+            "demo".into(),
+            pet::Change::Status("Testing".into()),
+            "Kiểm tra giao diện thông báo".into(),
+            "TaskBot THS".into(),
+        )]);
+        a.status = "pet-test".into();
+        return (a, iced::Task::none());
+    }
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    if std::env::args().any(|v| v == "--check-embedded-terminal" || v == "--check-embedded-claude")
+    {
+        let mut a = empty(mpsc::channel().0, mpsc::channel().1);
+        let (tx, rx) = mpsc::channel();
+        let cmd = if std::env::args().any(|v| v == "--check-embedded-claude") {
+            let mut cmd = portable_pty::CommandBuilder::new(default_cli());
+            let dir = std::env::temp_dir().join(format!("ths-native-test-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            cmd.cwd(dir);
+            cmd.env_remove("CLAUDECODE");
+            cmd.args(["--safe-mode", "--tools", ""]);
+            cmd
+        } else {
+            let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
+            cmd.args(["-c","printf '\\033[32mREADY\\033[0m\\n'; read -r line; printf 'Confirmed: %s\\n' \"$line\"; read -r line"]);
+            cmd
+        };
+        tx.send(terminal::Terminal::spawn(cmd, "THS-TEST", "SwiftTerm").unwrap())
+            .unwrap();
+        a.terminal_rx = rx;
+        a.busy = false;
+        return (a, iced::Task::none());
+    }
+    if std::env::args().any(|v| v == "--ui-benchmark") {
+        let mut a = empty(mpsc::channel().0, mpsc::channel().1);
+        a.benchmark = true;
+        a.busy = false;
+        a.status = "Kiểm tra chuyển động • dữ liệu tạm".into();
+        bot::MEASURE.store(true, std::sync::atomic::Ordering::Relaxed);
+        return (a, iced::Task::none());
+    }
+    let (tx, actions) = mpsc::channel();
+    let (out, rx) = mpsc::channel();
+    let (events, progress) = mpsc::channel();
+    std::thread::spawn(move || {
+        analysis::observe(events);
+        let c = match db() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = out.send((Data::default(), format!("Không mở được SQLite • {e}"), true));
+                return;
+            }
+        };
+        let mut d = match load(&c) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = out.send((Data::default(), e.to_string(), true));
+                return;
+            }
+        };
+        let count = d
+            .jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.phase,
+                    Start | Run | Audit | Check | Build | Roles | Upload | Close
+                )
+            })
+            .count();
+        let _ = out.send((
+            d.clone(),
+            if count > 0 {
+                format!("Có {count} bước đang dở. Kiểm tra tiến trình trước khi tiếp tục.")
+            } else {
+                "Sẵn sàng".into()
+            },
+            false,
+        ));
+        for a in actions {
+            let result = handle(&c, &mut d, a, &mut |d| {
+                let _ = out.send((d.clone(), "Đang xử lý…".into(), true));
+            });
+            let status = match result {
+                Ok(()) if !d.choices.is_empty() => "Chọn Workspace để đồng bộ công việc.".into(),
+                Ok(()) => format!("Đã cập nhật  •  {}", chrono::Local::now().format("%H:%M")),
+                Err(e) => {
+                    if let Ok(old) = load(&c) {
+                        d = old
+                    }
+                    format!("Lỗi • {e}")
+                }
+            };
+            let _ = out.send((d.clone(), status, false));
+            d.choices.clear();
+        }
+    });
+    let mut app = empty(tx, rx);
+    app.watch = Some(clickup_watch::Watch::start());
+    app.events = progress;
+    app.motion = std::fs::read_to_string(home().join("motion"))
+        .as_deref()
+        .ok()
+        != Some("off");
+    (app, iced::Task::none())
+}
+fn empty(tx: mpsc::Sender<Action>, rx: mpsc::Receiver<(Data, String, bool)>) -> App {
+    App {
+        pet: Default::default(),
+        watch: None,
+        pending_notice: None,
+        tab: TaskTab::Overview,
+        preview: Default::default(),
+        parked: vec![],
+        zoom: false,
+        terminal: None,
+        terminal_rx: mpsc::channel().1,
+        watching: None,
+        queued: None,
+        size: iced::Size::new(1160., 790.),
+        activity: None,
+        sessions: HashMap::new(),
+        events: mpsc::channel().1,
+        focused: true,
+        benchmark: false,
+        setup: false,
+        connecting: false,
+        motion: true,
+        t: 0.,
+        epoch: Instant::now(),
+        last_frame: Instant::now(),
+        active_time: Duration::ZERO,
+        active_ticks: 0,
+        failure: false,
+        data: Data::default(),
+        tx,
+        rx,
+        busy: true,
+        status: "Đang mở…".into(),
+        last: Instant::now(),
+        selected: String::new(),
+        form: blank(""),
+        links: false,
+        scope_key: String::new(),
+        filter: "Tất cả".into(),
+        order: "Ưu tiên",
+        collapsed: Default::default(),
+        query: String::new(),
+        drafts: HashMap::new(),
+        notes: HashMap::new(),
+        chosen: None,
+        token: String::new(),
+        role: String::new(),
+        username: String::new(),
+        pass: String::new(),
+        project_filter: "Tất cả".into(),
+        confirm: String::new(),
+        editing_agents: None,
+        advanced: false,
+        options: HashMap::new(),
+        show_accounts: false,
+        edit_token: false,
+        other_query: String::new(),
+    }
+}
+fn blank(id: &str) -> Project {
+    Project {
+        id: id.into(),
+        ..Default::default()
+    }
+}
+#[derive(Debug, Clone)]
+enum Msg {
+    Shrink,
+    Restore,
+    PetActive,
+    DismissPetNotice(u64),
+    #[cfg(not(target_os = "macos"))]
+    DragPet,
+    PetOpened(iced::window::Id),
+    Closed(iced::window::Id),
+    PetRead(String, Option<u64>),
+    PetInbox,
+    Inbox,
+    ClearInbox,
+    Watch(Option<String>),
+    AnalyzeChat(String),
+    CopyCliCommand(&'static str),
+    TermList,
+    Grid(Option<usize>),
+    Standalone,
+    OpenTerm(String),
+    #[cfg(target_os = "macos")]
+    Mounted(bool),
+    #[cfg(not(target_os = "macos"))]
+    Keys(String),
+    #[cfg(not(target_os = "macos"))]
+    ScrollTerm(i32),
+    #[cfg(not(target_os = "macos"))]
+    Paste,
+    #[cfg(not(target_os = "macos"))]
+    Pasted(String),
+    #[cfg(not(target_os = "macos"))]
+    CopyScreen,
+    EndTerm(bool),
+    Stay,
+    Size(iced::Size),
+    Tick,
+    Frame,
+    TaskTab(TaskTab),
+    Session(String, bool),
+    CopyBrief,
+    IgnoreLink,
+    Motion,
+    Setup,
+    Focus(bool),
+    Tab(bool),
+    Page(bool),
+    Select(String),
+    Edit(String),
+    Set(usize, String),
+    Pick(usize),
+    PickOutput(String),
+    Go(Action),
+    TaskScope(String),
+    Filter(String),
+    Sort(&'static str),
+    Fold(String),
+    NoteEdit(String, text_editor::Action),
+    Connect,
+    Choose(Workspace),
+    Account,
+    Kind(String),
+    Ai(bool),
+    AutoReply(bool),
+    ProjectFilter(String),
+    Confirm(String),
+    Agents,
+    AgentPreset,
+    AgentPick(usize),
+    AgentEdit(usize, bool, String),
+    AgentCheck(usize, bool),
+    Advanced,
+    Option(String, usize, String),
+    Accounts,
+    EditToken,
+}
+fn field(p: &mut Project, i: usize) -> &mut String {
+    match i {
+        0 => &mut p.id,
+        1 => &mut p.repo,
+        4 => &mut p.agent,
+        9 => &mut p.apk_dir,
+        _ => &mut p.runner,
+    }
+}
+fn animate(a: &mut App, now: Instant) {
+    let elapsed = now.saturating_duration_since(a.last_frame);
+    a.last_frame = now;
+    if a.motion && (a.focused || a.pet.floating.is_some()) {
+        if a.benchmark {
+            a.active_time += elapsed;
+            a.active_ticks += 1;
+        }
+        a.t = (a.t + elapsed.as_secs_f32().min(0.08)) % 4.;
+    }
+}
+fn can_connect(a: &App) -> bool {
+    !a.busy && !a.token.trim().is_empty() && (a.data.choices.is_empty() || a.chosen.is_some())
+}
+fn credentials(a: &App) -> Element<'_, Msg> {
+    let mut form = column![
+        text("Token cá nhân").size(14).color(SUB),
+        text_input(
+            if a.data.team.is_empty() {
+                "Nhập token API ClickUp"
+            } else {
+                "Nhập token mới nếu cần thay đổi"
+            },
+            &a.token
+        )
+        .id(text_input::Id::new("token"))
+        .style(style::field)
+        .secure(true)
+        .padding(11)
+        .on_input_maybe((!a.busy).then_some(|s| Msg::Set(14, s)))
+        .on_submit_maybe(can_connect(a).then_some(Msg::Connect))
+    ]
+    .spacing(9);
+    if !a.data.choices.is_empty() && !a.token.is_empty() {
+        form = form.push(
+            pick_list(a.data.choices.clone(), a.chosen.clone(), Msg::Choose)
+                .placeholder("Chọn Workspace")
+                .width(Fill)
+                .style(style::select)
+                .padding(10),
+        );
+    } else if !a.data.team.is_empty() {
+        form = form.push(
+            text(format!(
+                "Workspace hiện tại • {}",
+                if a.data.workspace_name.is_empty() {
+                    &a.data.team
+                } else {
+                    &a.data.workspace_name
+                }
+            ))
+            .size(14)
+            .color(CYAN),
+        );
+    }
+    form.into()
+}
+fn refresh_preview(a: &mut App) {
+    if let Some(j) = a.data.jobs.iter().find(|j| j.id == a.selected) {
+        a.notes
+            .entry(j.id.clone())
+            .or_insert_with(|| text_editor::Content::with_text(j.note.trim()));
+    }
+    a.preview = a
+        .data
+        .jobs
+        .iter()
+        .find(|j| j.id == a.selected)
+        .map(report::Preview::new)
+        .unwrap_or_default();
+}
+fn update(a: &mut App, m: Msg) {
+    if matches!(m, Msg::Tick) {
+        a.pet.expire_bubble(Instant::now());
+        if let Some(watch) = a.watch.as_mut() {
+            watch.tick(&a.data, &mut a.pet);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if matches!(m, Msg::Tick) {
+            for t in &mut a.parked {
+                t.tick();
+            }
+        }
+        if a.terminal.as_ref().is_some_and(|t| !t.mounted)
+            && matches!(
+                m,
+                Msg::Grid(_) | Msg::TermList | Msg::Standalone | Msg::EndTerm(_)
+            )
+        {
+            return;
+        }
+        if let Msg::Grid(slot) = &m {
+            if let Some(t) = a.terminal.take() {
+                a.parked.push(t)
+            }
+            if let Some(i) = a
+                .parked
+                .iter()
+                .position(|t| slot.is_none_or(|n| t.slot == n))
+            {
+                let mut t = a.parked.remove(i);
+                t.confirm = false;
+                a.zoom = slot.is_some();
+                native_terminal::layout(if a.zoom { t.slot as isize } else { -1 }, t.slot);
+                a.terminal = Some(t);
+            }
+            return;
+        }
+        if matches!(m, Msg::TermList | Msg::Standalone) && a.terminal.is_some() {
+            let t = a.terminal.take().unwrap();
+            native_terminal::layout(-2, t.slot);
+            a.parked.push(t);
+            a.last_frame = Instant::now();
+        }
+        if let Msg::OpenTerm(id) = &m {
+            if let Some(t) = a.parked.iter().find(|t| t.id == *id) {
+                return update(a, Msg::Grid(Some(t.slot)));
+            }
+        }
+        if matches!(m, Msg::OpenTerm(_) | Msg::AnalyzeChat(_) | Msg::Standalone)
+            && a.parked.len() >= 4
+        {
+            a.status = "Đã đủ 4 phiên. Chọn Terminal rồi đóng một ô để mở thêm.".into();
+            a.failure = true;
+            return;
+        }
+        if let Msg::Go(act) = &m {
+            let key = match act {
+                Action::Act(k, ..)
+                | Action::Scan(k)
+                | Action::ScanChat(k)
+                | Action::ScanRun(k, ..)
+                | Action::Note(k, ..)
+                | Action::AskBrief(k, ..)
+                | Action::Revise(k, ..)
+                | Action::Rebuild(k, ..)
+                | Action::Reconcile(k, ..)
+                | Action::Output(k, ..) => Some(k),
+                _ => None,
+            };
+            if a.parked.iter().any(|t| !t.ended && Some(&t.id) == key) {
+                a.watching = None;
+                a.queued = None;
+                a.failure = true;
+                a.status = "Task này đang mở trong Terminal. Dừng phiên trước khi chạy lại.".into();
+                return;
+            }
+        }
+    }
+    if let Some(term) = a.terminal.as_mut() {
+        let poll_worker = cfg!(target_os = "macos") && matches!(m, Msg::Tick) && a.busy;
+        match m {
+            #[cfg(target_os = "macos")]
+            Msg::Mounted(success) => {
+                if success {
+                    term.mounted = true;
+                } else {
+                    a.terminal = None;
+                    #[cfg(target_os = "macos")]
+                    native_terminal::layout(-2, 0);
+                    a.failure = true;
+                    a.status = "Không gắn được terminal vào cửa sổ TaskBot.".into();
+                }
+            }
+            Msg::Tick => term.tick(),
+            #[cfg(not(target_os = "macos"))]
+            Msg::Keys(s) => term.send(s),
+            #[cfg(not(target_os = "macos"))]
+            Msg::Pasted(s) => term.paste(s),
+            #[cfg(not(target_os = "macos"))]
+            Msg::ScrollTerm(by) => term.scroll(by),
+            #[cfg(not(target_os = "macos"))]
+            Msg::Size(s) => {
+                a.size = s;
+                term.resize(s.width, s.height)
+            }
+            Msg::Stay => term.confirm = false,
+            Msg::EndTerm(false) => term.confirm = true,
+            Msg::EndTerm(true) => {
+                let standalone = term.id.is_empty();
+                let analysis = term.analysis;
+                let id = term.id.clone();
+                a.terminal = None;
+                if !standalone {
+                    a.selected = id;
+                    refresh_preview(a);
+                }
+                #[cfg(target_os = "macos")]
+                if !a.parked.is_empty() {
+                    update(a, Msg::Grid(None));
+                }
+                if analysis {
+                    a.tab = TaskTab::Analysis;
+                }
+                a.last = Instant::now();
+                a.status = if standalone {
+                    "Đã đóng terminal độc lập."
+                } else if analysis {
+                    "Chọn Cập nhật từ chat để đưa trao đổi vào báo cáo."
+                } else {
+                    "Đã đóng terminal · Tiếp tục task để kiểm tra lại"
+                }
+                .into();
+            }
+            _ => (),
+        }
+        if !poll_worker {
+            return;
+        }
+        return poll_background(a);
+    }
+    match m {
+        #[cfg(target_os = "macos")]
+        Msg::Mounted(_) => (),
+        #[cfg(not(target_os = "macos"))]
+        Msg::Keys(_) | Msg::ScrollTerm(_) | Msg::Paste | Msg::CopyScreen | Msg::Pasted(_) => (),
+        Msg::TermList | Msg::Grid(_) | Msg::EndTerm(_) | Msg::Stay | Msg::CopyCliCommand(_) => (),
+        Msg::Size(s) => {
+            if a.pet.floating.is_none() {
+                a.size = s
+            }
+        }
+        Msg::PetActive => a.pet.activity = Some(Instant::now()),
+        Msg::DismissPetNotice(key) => a.pet.dismiss_bubble(key),
+        #[cfg(not(target_os = "macos"))]
+        Msg::DragPet => (),
+        Msg::Shrink
+        | Msg::Restore
+        | Msg::PetOpened(_)
+        | Msg::Closed(_)
+        | Msg::PetRead(..)
+        | Msg::PetInbox => (),
+        Msg::Inbox => {
+            a.pet.expanded = !a.pet.expanded;
+            if !a.pet.expanded {
+                a.pending_notice = None;
+            }
+        }
+        Msg::ClearInbox => {
+            a.pet.clear_alerts();
+            a.pending_notice = None;
+        }
+        Msg::Watch(id) => {
+            a.watching = id;
+            if a.watching.is_none() {
+                a.queued = None;
+            }
+        }
+        Msg::AnalyzeChat(id) => {
+            if !a.busy {
+                a.queued = Some(id.clone());
+                a.watching = Some(id.clone());
+                update(a, Msg::Go(Action::ScanChat(id)));
+            }
+        }
+        Msg::Standalone => {
+            if a.busy || a.benchmark {
+                return;
+            }
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Chọn thư mục làm việc cho Claude Code · Phiên riêng");
+            if let Some(p) = a
+                .data
+                .jobs
+                .iter()
+                .find(|j| j.id == a.selected)
+                .and_then(|j| a.data.projects.iter().find(|p| p.id == j.list))
+            {
+                dialog = dialog.set_directory(&p.repo);
+            }
+            if let Some(path) = dialog.pick_folder() {
+                let (tx, rx) = mpsc::channel();
+                a.terminal_rx = rx;
+                update(a, Msg::Go(Action::Standalone(path, tx)));
+            }
+        }
+        Msg::OpenTerm(id) => {
+            if a.busy {
+                a.queued = if a.queued.as_ref() == Some(&id) {
+                    None
+                } else {
+                    Some(id)
+                };
+            } else if let Some(j) = a.data.jobs.iter().find(|j| {
+                j.id == id
+                    && ((terminal::allowed(j) && !j.session.is_empty())
+                        || (j.start == 0
+                            && !j.inactive
+                            && a.data
+                                .projects
+                                .iter()
+                                .any(|p| p.id == j.list && analysis::session(j, p).is_some())))
+            }) {
+                let (tx, rx) = mpsc::channel();
+                a.terminal_rx = rx;
+                update(a, Msg::Go(Action::Terminal(id, j.revision, tx)));
+            } else {
+                a.status = "Chưa có phiên lập trình để tiếp tục.".into();
+            }
+        }
+        Msg::Focus(v) => {
+            a.focused = v;
+            a.last_frame = Instant::now()
+        }
+        Msg::Tab(_) | Msg::CopyBrief | Msg::IgnoreLink => {}
+        Msg::Session(id, open) => a.sessions.entry(id).or_default().toggle = Some(open),
+        Msg::TaskTab(tab) => {
+            a.tab = tab;
+            a.confirm.clear();
+        }
+        Msg::Motion => {
+            a.motion = !a.motion;
+            a.last_frame = Instant::now();
+            if !a.benchmark
+                && !cfg!(test)
+                && std::fs::write(home().join("motion"), if a.motion { "on" } else { "off" })
+                    .is_err()
+            {
+                a.status = "Không lưu được tùy chọn chuyển động.".into();
+                a.failure = true;
+            }
+        }
+        Msg::Tick => {
+            poll_background(a);
+        }
+        Msg::Frame => animate(a, Instant::now()),
+        Msg::Setup => {
+            a.setup = true;
+        }
+        Msg::Agents => {
+            a.pet.expanded = false;
+            a.editing_agents = Some(a.data.agents.clone());
+        }
+        Msg::AgentPreset => a.editing_agents = Some(agents::Settings::preset()),
+        Msg::AgentEdit(i, model, value) => {
+            if let Some(draft) = &mut a.editing_agents {
+                let p = &mut draft.profiles[i];
+                if model {
+                    p.model = value;
+                } else {
+                    p.role = value;
+                    p.custom = None;
+                }
+            }
+        }
+        Msg::AgentCheck(i, v) => {
+            if let Some(draft) = &mut a.editing_agents {
+                if i == agents::REVIEW {
+                    draft.review = v;
+                } else {
+                    draft.qa = v;
+                }
+            }
+        }
+        Msg::AgentPick(i) => {
+            if let Some(draft) = &mut a.editing_agents {
+                let mut dlg = rfd::FileDialog::new().add_filter("Claude Agent", &["md"]);
+                if let Some(folder) = dirs::home_dir()
+                    .map(|d| d.join(".claude/agents"))
+                    .filter(|d| d.is_dir())
+                {
+                    dlg = dlg.set_directory(folder);
+                }
+                if let Some(file) = dlg.pick_file() {
+                    match draft.profiles[i].load(&file) {
+                        Err(e) => {
+                            a.failure = true;
+                            a.status = e.to_string();
+                        }
+                        Ok(()) => {
+                            a.failure = false;
+                            a.status = "Đã nhập hướng dẫn. Bấm Lưu để áp dụng.".into();
+                        }
+                    }
+                }
+            }
+        }
+        Msg::Page(v) => {
+            a.pending_notice = None;
+            a.pet.expanded = false;
+            a.editing_agents = None;
+            a.edit_token = false;
+            a.setup = false;
+            if a.links != v {
+                std::mem::swap(&mut a.query, &mut a.other_query)
+            }
+            a.links = v;
+            a.confirm.clear();
+            a.pass.clear();
+            a.token.clear();
+            a.chosen = None;
+            a.data.choices.clear();
+        }
+        Msg::Account => {
+            let pass = std::mem::take(&mut a.pass);
+            update(
+                a,
+                Msg::Go(Action::Account(
+                    a.form.id.clone(),
+                    a.role.trim().into(),
+                    a.username.clone(),
+                    pass,
+                )),
+            )
+        }
+        Msg::Kind(k) => {
+            if k != "android_app" {
+                a.form.apk.clear();
+                a.form.apk_dir.clear()
+            } else if a.form.apk_dir.is_empty() {
+                a.form.apk_dir = android::suggested(&a.form.repo);
+            }
+            a.form.kind = k
+        }
+        Msg::AutoReply(v) => a.form.auto_reply = v,
+        Msg::Ai(b) => a.form.ai = b,
+        Msg::ProjectFilter(f) => a.project_filter = f,
+        Msg::Confirm(x) => a.confirm = x,
+        Msg::EditToken => {
+            a.edit_token = !a.edit_token;
+            a.token.clear();
+        }
+        Msg::Advanced => a.advanced = !a.advanced,
+        Msg::Option(key, i, v) => {
+            let opts = a.options.entry(key).or_default();
+            match i {
+                0 => opts.active = v,
+                1 => opts.done = v,
+                _ => opts.tester = v,
+            }
+        }
+        Msg::Accounts => {
+            a.edit_token = false;
+            a.token.clear();
+            a.show_accounts = !a.show_accounts;
+            a.pass.clear()
+        }
+        Msg::Select(k) => {
+            a.pending_notice = None;
+            a.tab = TaskTab::Overview;
+            a.selected = k;
+            refresh_preview(a);
+            a.confirm.clear();
+        }
+        Msg::Edit(k) => {
+            a.advanced = false;
+            a.form = a
+                .data
+                .projects
+                .iter()
+                .find(|p| p.id == k)
+                .cloned()
+                .unwrap_or_else(|| blank(&k));
+            a.show_accounts = false;
+            if a.form.agent.is_empty() {
+                a.form.agent = default_cli();
+            }
+            a.role.clear();
+            a.username.clear();
+            update(a, Msg::Page(true))
+        }
+        Msg::Set(i, v) => {
+            if i == 0 {
+                a.pass.clear();
+                a.confirm.clear();
+            }
+            match i {
+                11 => a.query = v,
+                12 => {
+                    a.drafts.insert(a.selected.clone(), v);
+                }
+                14 => {
+                    a.token = v;
+                    a.data.choices.clear();
+                    a.chosen = None;
+                }
+                15 => a.role = v,
+                16 => a.username = v,
+                17 => a.pass = v,
+                _ => *field(&mut a.form, i) = v,
+            }
+        }
+        Msg::PickOutput(key) => {
+            if let Some(job) = a.data.jobs.iter().find(|j| j.id == key && j.phase == Build) {
+                let root = work(job);
+                if let Some(path) = rfd::FileDialog::new().set_directory(&root).pick_folder() {
+                    match android::selected(&root, &path) {
+                        Ok(name) => update(a, Msg::Go(Action::Output(key, job.revision, name))),
+                        Err(e) => {
+                            a.failure = true;
+                            a.status = e.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        Msg::Pick(i) => {
+            let mut dlg = rfd::FileDialog::new();
+            if i == 9 {
+                dlg = dlg.set_directory(&a.form.repo);
+            }
+            if let Some(path) = if matches!(i, 1 | 9) {
+                dlg.pick_folder()
+            } else {
+                dlg.pick_file()
+            } {
+                if i == 9 {
+                    match android::selected(&a.form.repo, &path) {
+                        Ok(folder) => {
+                            a.form.apk_dir = folder;
+                            a.failure = false;
+                            a.status = "Đã chọn thư mục APK".into();
+                        }
+                        Err(e) => {
+                            a.failure = true;
+                            a.status = e.to_string();
+                        }
+                    }
+                } else {
+                    let default = android::suggested(&a.form.repo);
+                    *field(&mut a.form, i) = path.display().to_string();
+                    if i == 1 && a.form.android() && a.form.apk_dir == default {
+                        a.form.apk_dir = android::suggested(&a.form.repo);
+                    }
+                }
+            }
+        }
+        Msg::TaskScope(key) => {
+            a.collapsed.clear();
+            if !key.is_empty()
+                && !a
+                    .data
+                    .jobs
+                    .iter()
+                    .any(|j| j.id == a.selected && project_key(j) == key)
+            {
+                let mut candidates = a
+                    .data
+                    .jobs
+                    .iter()
+                    .filter(|j| {
+                        project_key(j) == key
+                            && task_matches(a, j, &group_title(j, &a.data), &a.query.to_lowercase())
+                    })
+                    .collect::<Vec<_>>();
+                sort_tasks(
+                    &mut candidates,
+                    a.order,
+                    a.activity.as_ref().map(|x| x.id.as_str()),
+                );
+                if let Some(task) = candidates.first() {
+                    update(a, Msg::Select(task.id.clone()));
+                }
+            }
+            a.scope_key = key;
+        }
+        Msg::Filter(f) => {
+            a.filter = f;
+            a.collapsed.clear();
+        }
+        Msg::Sort(s) => a.order = s,
+        Msg::Fold(key) => {
+            if !a.collapsed.remove(&key) {
+                a.collapsed.insert(key);
+            }
+        }
+        Msg::NoteEdit(key, action) => {
+            if let Some(content) = a.notes.get_mut(&key) {
+                content.perform(action);
+            }
+        }
+        Msg::Choose(w) => a.chosen = Some(w),
+        Msg::Connect => {
+            if !can_connect(a) || a.benchmark {
+                return;
+            }
+            let key = a.chosen.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+            a.connecting = true;
+            update(a, Msg::Go(Action::Connect(key, a.token.trim().into())))
+        }
+        Msg::Go(mut act) => {
+            if a.busy || a.benchmark {
+                return;
+            }
+            if let Action::Sync(ref mut protected) = act {
+                protected.extend(
+                    a.parked
+                        .iter()
+                        .filter(|t| !t.ended && !t.id.is_empty())
+                        .map(|t| t.id.clone()),
+                );
+            }
+            if let Action::Act(_, _, _, ref mut at, _) = act {
+                *at = now();
+            }
+            a.confirm.clear();
+            a.activity = if let Action::Scan(ref key)
+            | Action::ScanChat(ref key)
+            | Action::ScanRun(ref key, _, _)
+            | Action::Note(ref key, _, _, true) = act
+            {
+                Some(analysis::Activity::new(key))
+            } else {
+                None
+            };
+            if matches!(act, Action::Note(_, _, _, true) | Action::ScanChat(_)) {
+                a.tab = TaskTab::Overview;
+            }
+            let syncing = matches!(&act, Action::Sync(_));
+            if a.tx.send(act).is_ok() {
+                if syncing {
+                    if let Some(watch) = a.watch.as_mut() {
+                        watch.needs_import = false;
+                    }
+                }
+                a.failure = false;
+                a.status = "Đang xử lý…".into();
+                a.busy = true;
+                a.last = Instant::now()
+            }
+        }
+    }
+}
+fn date(ms: u64) -> String {
+    i64::try_from(ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%d/%m/%Y  %H:%M  %:z")
+                .to_string()
+        })
+        .unwrap_or_else(|| "Chưa có dữ liệu".into())
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkChoice {
+    id: String,
+    name: String,
+    linked: bool,
+}
+impl LinkChoice {
+    fn label(&self) -> &'static str {
+        if self.linked {
+            "Đã liên kết"
+        } else {
+            "Chưa liên kết"
+        }
+    }
+    fn color(&self) -> iced::Color {
+        if self.linked {
+            style::accent(Done)
+        } else {
+            style::AMBER
+        }
+    }
+}
+impl std::fmt::Display for LinkChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}  ·  {}  ·  {}", self.label(), self.name, self.id)
+    }
+}
+fn link_choices(data: &Data) -> Vec<LinkChoice> {
+    let mut rows = std::collections::BTreeMap::new();
+    for p in &data.projects {
+        rows.insert(
+            p.id.clone(),
+            LinkChoice {
+                id: p.id.clone(),
+                name: "Dự án ClickUp".into(),
+                linked: true,
+            },
+        );
+    }
+    for j in &data.jobs {
+        let list = j.keys.first().unwrap_or(&j.list);
+        if list.is_empty() {
+            continue;
+        }
+        // A folder or space already mapped to Git should open its saved link.
+        let key = if rows.get(&j.list).is_some_and(|r| r.linked) {
+            &j.list
+        } else {
+            list
+        };
+        let row = rows.entry(key.clone()).or_insert_with(|| LinkChoice {
+            id: key.clone(),
+            name: "Danh sách ClickUp".into(),
+            linked: false,
+        });
+        if key == list && !j.name.trim().is_empty() {
+            row.name = j.name.clone();
+        }
+    }
+    rows.into_values().collect()
+}
+fn project_key(j: &Job) -> String {
+    if j.list.is_empty() {
+        format!("unknown:{}", j.name)
+    } else {
+        j.list.clone()
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
+struct Scope(String, String);
+impl std::fmt::Display for Scope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+fn task_matches(a: &App, j: &Job, name: &str, q: &str) -> bool {
+    (q.is_empty()
+        || format!("{} {} {} {} {}", j.title, j.name, j.id, j.list, name)
+            .to_lowercase()
+            .contains(q))
+        && match a.filter.as_str() {
+            "Tất cả" => true,
+            "Cần tôi xử lý" => {
+                matches!(
+                    j.phase,
+                    Link | Analyze
+                        | Info
+                        | Ready
+                        | Tech
+                        | Question
+                        | Review
+                        | Start
+                        | Run
+                        | Audit
+                        | Check
+                        | Build
+                        | Roles
+                        | Upload
+                        | Close
+                ) || !j.error.is_empty()
+            }
+            "Lỗi" => !j.error.is_empty(),
+            s => j.phase.label() == s,
+        }
+}
+fn group_title(j: &Job, d: &Data) -> String {
+    if !j.list.contains(':') && !j.name.trim().is_empty() {
+        return j.name.trim().to_owned();
+    }
+    if !j.group_name.trim().is_empty() {
+        return j.group_name.clone();
+    }
+    d.projects
+        .iter()
+        .find(|p| p.id == j.list)
+        .or(j.cfg.as_ref())
+        .and_then(|p| std::path::Path::new(&p.repo).file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            if j.list.is_empty() {
+                "Chưa rõ dự án".into()
+            } else {
+                format!("ClickUp {}", j.list)
+            }
+        })
+}
+fn sort_tasks(tasks: &mut Vec<&Job>, order: &str, active: Option<&str>) {
+    let priority = |j: &Job| {
+        if active == Some(j.id.as_str()) {
+            0
+        } else if j.inactive || j.phase == Done {
+            5
+        } else if !j.error.is_empty() {
+            1
+        } else if matches!(j.phase, Info | Tech | Question | Review) {
+            2
+        } else if j.phase == Wait {
+            4
+        } else {
+            3
+        }
+    };
+    let due = |j: &Job| {
+        if j.deadline == 0 {
+            u64::MAX
+        } else {
+            j.deadline
+        }
+    };
+    tasks.sort_by(|x, y| {
+        match order {
+            "Tên A–Z" => x.title.to_lowercase().cmp(&y.title.to_lowercase()),
+            "Hạn gần" => due(x).cmp(&due(y)),
+            "ID" => std::cmp::Ordering::Equal,
+            _ => (priority(x), due(x)).cmp(&(priority(y), due(y))),
+        }
+        .then_with(|| {
+            let key = |j: &Job| {
+                let pre = j.id.trim_end_matches(|c: char| c.is_ascii_digit());
+                (
+                    pre.to_lowercase(),
+                    j.id[pre.len()..].parse::<u64>().unwrap_or_default(),
+                )
+            };
+            key(x).cmp(&key(y)).then(x.id.cmp(&y.id))
+        })
+    });
+}
+fn excerpt(raw: &str, limit: usize) -> String {
+    let mut chars = raw
+        .split_whitespace()
+        .flat_map(|w| w.chars().chain(std::iter::once(' ')));
+    let mut out: String = chars.by_ref().take(limit).collect();
+    if chars.any(|c| !c.is_whitespace()) {
+        out.push('…')
+    }
+    out.trim_end().to_string()
+}
+
+fn task_error_panel<'a>(
+    a: &App,
+    job: &'a Job,
+    project: Option<&Project>,
+    failure: Option<&claude::Failure>,
+) -> Element<'a, Msg> {
+    use claude::Failure;
+
+    let (title, hint, command) = match failure {
+        Some(Failure::Launch) => (
+            "Không mở được Claude CLI",
+            "Kiểm tra đường dẫn Claude CLI trong Dự án → Nâng cao.",
+            None,
+        ),
+        Some(Failure::Auth) => (
+            "Cần đăng nhập lại Claude",
+            "Chạy lệnh này trong Terminal của macOS, rồi thử lại bước vừa dừng.",
+            Some("claude auth login"),
+        ),
+        Some(Failure::Limit) => (
+            "Claude đã chạm giới hạn sử dụng",
+            "Kiểm tra thời điểm hạn mức được đặt lại trong Claude, rồi thử lại bước vừa dừng.",
+            None,
+        ),
+        Some(Failure::Network) => (
+            "Claude gặp lỗi kết nối",
+            "Kiểm tra mạng, rồi thử lại bước vừa dừng.",
+            None,
+        ),
+        Some(Failure::Attachment) => (
+            "Claude không đọc được tệp đính kèm",
+            "Mở tab ClickUp để xem tệp đính kèm. Kiểm tra lại định dạng và dung lượng tệp trước khi thử lại.",
+            None,
+        ),
+        Some(Failure::Unknown) => (
+            "Claude CLI đã dừng",
+            "Chưa xác định được nguyên nhân. Chạy lệnh dưới đây trong Terminal của macOS để kiểm tra đăng nhập, rồi thử lại.",
+            Some("claude auth status"),
+        ),
+        None => ("Task đang bị gián đoạn", job.error.as_str(), None),
+    };
+    let mut actions = row![].spacing(8).align_y(iced::Center);
+    if let Some(command) = command {
+        actions = actions.push(
+            button("Sao chép lệnh")
+                .style(style::ghost)
+                .on_press(Msg::CopyCliCommand(command)),
+        );
+    }
+    if failure == Some(&Failure::Launch) && project.is_some() {
+        actions = actions.push(
+            button("Mở cài đặt dự án")
+                .style(style::ghost)
+                .on_press(Msg::Edit(job.list.clone())),
+        );
+    }
+    if failure == Some(&Failure::Attachment)
+        || (job.phase == Ready && job.error.contains("trạng thái"))
+    {
+        actions = actions.push(
+            button("Mở tab ClickUp")
+                .style(style::ghost)
+                .on_press(Msg::TaskTab(TaskTab::ClickUp)),
+        );
+    }
+    actions = actions.push(
+        button("Xem nhật ký")
+            .style(style::ghost)
+            .on_press(Msg::TaskTab(TaskTab::History)),
+    );
+    let mut explanation = column![
+        text(title).font(BOLD).size(16).color(ROSE),
+        text(hint)
+            .size(14)
+            .color(FG)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+    ]
+    .spacing(5)
+    .width(Fill);
+    if let Some(command) = command {
+        explanation = explanation.push(
+            container(text(command).font(iced::Font::MONOSPACE).size(13))
+                .style(style::tint(CYAN))
+                .padding([4, 8]),
+        );
+    }
+    container(
+        column![
+            row![
+                bot::avatar(a.t, a.motion && a.focused, false, ROSE, 50.),
+                explanation
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
+            actions
+        ]
+        .spacing(10),
+    )
+    .padding(12)
+    .width(Fill)
+    .style(style::tint(ROSE))
+    .into()
+}
+
+fn view<'a>(a: &'a App) -> Element<'a, Msg> {
+    if let Some(term) = &a.terminal {
+        #[cfg(target_os = "macos")]
+        return native_terminal::view(a, term);
+        #[cfg(not(target_os = "macos"))]
+        return term.view();
+    }
+    if let Some(id) = &a.watching {
+        let live = a.activity.as_ref().filter(|run| run.id == *id);
+        let mut log = column![].spacing(12).width(Fill);
+        if let Some(h) = a.sessions.get(id) {
+            for line in &h.entries {
+                log = log.push(
+                    text(line)
+                        .font(iced::Font::MONOSPACE)
+                        .color(iced::color!(0xd3e3f5))
+                        .size(14),
+                );
+            }
+        }
+        if let Some(run) = live {
+            log = log.push(
+                text(format!(
+                    "{}  ·  {}  ·  {} tệp đã đọc",
+                    run.elapsed(),
+                    run.stage,
+                    run.files
+                ))
+                .color(iced::color!(0x78e3dc)),
+            );
+            if !run.partial.is_empty() {
+                log = log.push(text(&run.partial).color(iced::Color::WHITE).size(15));
+            }
+        }
+        let pending = a.queued.as_ref() == Some(id);
+        return column![
+            row![
+                text(format!("Claude CLI   /   {id}   ·   Phân tích trực tiếp"))
+                    .size(19)
+                    .font(BOLD)
+                    .color(STEEL)
+                    .width(Fill),
+                button("Về task")
+                    .style(style::ghost)
+                    .on_press(Msg::Watch(None))
+            ]
+            .align_y(iced::Center),
+            container(
+                scrollable(log.padding(iced::Padding::new(0.).right(15)))
+                    .height(Fill)
+                    .anchor_bottom()
+            )
+            .padding(16)
+            .width(Fill)
+            .height(Fill)
+            .style(|_| container::Style::default()
+                .background(iced::color!(0x101829))
+                .border(iced::border::rounded(12))),
+            row![
+                text(if pending {
+                    "Terminal sẽ mở khi Claude trả kết quả."
+                } else {
+                    "Đang xem đầu ra CLI. Có thể chat sau khi phân tích xong."
+                })
+                .width(Fill)
+                .color(SUB)
+                .size(14),
+                button(if pending {
+                    "Hủy chờ"
+                } else {
+                    "Chat khi xong"
+                })
+                .style(style::main_button)
+                .on_press(Msg::OpenTerm(id.clone()))
+            ]
+            .align_y(iced::Center)
+        ]
+        .spacing(12)
+        .padding(16)
+        .into();
+    }
+    let chrome_button = |label: String, selected, message| {
+        button(text(label).font(style::MEDIUM).size(14))
+            .style(style::header_button(selected))
+            .padding([8, 10])
+            .on_press_maybe(message)
+    };
+    let nav = |label: &str, projects| {
+        chrome_button(
+            label.to_owned(),
+            !a.pet.expanded && a.editing_agents.is_none() && a.links == projects,
+            Some(Msg::Page(projects)),
+        )
+    };
+    let go = |s: &'static str, act| {
+        button(text(s).font(BOLD).size(15))
+            .style(style::main_button)
+            .padding([10, 15])
+            .on_press_maybe((!a.busy).then_some(Msg::Go(act)))
+    };
+    let brand = row![
+        bot::avatar(a.t, false, false, CYAN, 33.),
+        text("TaskBot THS")
+            .font(BOLD)
+            .size(17)
+            .color(style::CHROME_TEXT)
+    ]
+    .align_y(iced::Center)
+    .spacing(7);
+    let sync = chrome_button(
+        if a.busy {
+            "Đang xử lý"
+        } else {
+            "Đồng bộ"
+        }
+        .into(),
+        true,
+        (!a.busy && !a.data.team.is_empty()).then_some(Msg::Go(Action::Sync(vec![]))),
+    );
+    let top = row![
+            brand,
+            Space::new(9, 1),
+            container(Space::new(1, 24))
+                .style(|_| container::Style::default()
+                    .background(style::CHROME_TEXT.scale_alpha(0.20))),
+            Space::new(3, 1),
+            nav("Công việc", false),
+            nav("Dự án", true),
+            horizontal_space(),
+            chrome_button(
+                "Agent".into(),
+                a.editing_agents.is_some(),
+            a.editing_agents.is_none().then_some(Msg::Agents)
+            ),
+            chrome_button(
+                if a.parked.is_empty() {
+                    "Terminal".into()
+                } else {
+                    format!("Terminal ({})", a.parked.len())
+                },
+                false,
+                if a.parked.is_empty() {
+                    (!a.busy).then_some(Msg::Standalone)
+                } else {
+                    Some(Msg::Grid(None))
+                },
+            ),
+            chrome_button(
+                if a.pet.alerts.is_empty() {
+                    "Thông báo".into()
+                } else {
+                    format!("Thông báo ({})", a.pet.alerts.len())
+                },
+                a.pet.expanded,
+                Some(Msg::Inbox),
+            ),
+            chrome_button("Pet nổi".into(), false, Some(Msg::Shrink)),
+            Space::new(3, 1),
+            sync,
+        ]
+    .align_y(iced::Center)
+    .spacing(3);
+    let footer = row![
+        container(Space::new(7, 7)).style(|_| container::Style {
+            background: Some(
+                if a.failure {
+                    ROSE
+                } else if a.busy {
+                    STEEL
+                } else {
+                    style::accent(Done)
+                }
+                .into()
+            ),
+            border: iced::Border {
+                radius: 4.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        text(if let Some(live) = &a.activity {
+            format!("{} · {} · {}", live.id, live.stage, live.elapsed())
+        } else {
+            a.status.clone()
+        })
+        .size(12)
+        .color(if a.failure { ROSE } else { SUB })
+        .width(Fill),
+        text(if a.data.synced == 0 {
+            "Chưa đồng bộ".into()
+        } else {
+            format!("Đồng bộ gần nhất · {}", date(a.data.synced))
+        })
+        .size(12)
+        .color(SUB),
+        button(
+            text(if a.motion {
+                "Tắt chuyển động"
+            } else {
+                "Bật chuyển động"
+            })
+            .size(12)
+        )
+        .style(style::tab(false))
+        .padding([4, 8])
+        .on_press(Msg::Motion)
+    ]
+    .align_y(iced::Center)
+    .spacing(8);
+    let workspace = !a.pet.expanded
+        && a.editing_agents.is_none()
+        && (a.links || !a.data.team.is_empty() || !a.data.jobs.is_empty());
+    let layout = |body: Element<'a, Msg>| {
+        let content = if workspace {
+            body
+        } else {
+            container(body)
+                .padding([16, 22])
+                .width(Fill)
+                .height(Fill)
+                .into()
+        };
+        container(column![
+            container(top)
+                .padding([11, 18])
+                .width(Fill)
+                .style(style::header),
+            content,
+            container(Space::new(Fill, 1)).style(style::divider),
+            container(footer).padding([4, 18]).width(Fill)
+        ])
+        .width(Fill)
+        .height(Fill)
+        .style(|_| container::Style::default().background(style::BG).color(FG))
+        .into()
+    };
+    if a.pet.expanded {
+        let mut items = column![row![
+            text("Thông báo ClickUp").size(25).font(BOLD),
+            horizontal_space(),
+            button("Đã đọc tất cả")
+                .style(style::ghost)
+                .on_press(Msg::ClearInbox),
+            button("Quay lại")
+                .style(style::main_button)
+                .on_press(Msg::Inbox)
+        ]
+        .spacing(10)]
+        .spacing(12);
+        if a.pet.alerts.is_empty() {
+            items = items.push(text("Chưa có cập nhật mới.").color(SUB));
+        }
+        for alert in &a.pet.alerts {
+            items = items.push(pet::notice(alert, false));
+        }
+        if a.pending_notice.is_some() {
+            items = items.push(
+                text("Đang chờ tải chi tiết task từ ClickUp…")
+                    .size(14)
+                    .color(SUB),
+            );
+        }
+        return layout(
+            container(scrollable(items).height(Fill))
+                .padding(20)
+                .width(Fill)
+                .style(style::panel)
+                .into(),
+        );
+    }
+    if let Some(settings) = &a.editing_agents {
+        let mut rows = column![
+            row![
+                column![
+                    text("Agent theo giai đoạn").font(BOLD).size(23),
+                    text("Claude CLI  ·  Cấu hình chung cho các dự án")
+                        .size(14)
+                        .color(SUB)
+                ]
+                .spacing(4)
+                .width(Fill),
+                button("Dùng gợi ý")
+                    .style(style::ghost)
+                    .padding([8, 12])
+                    .on_press(Msg::AgentPreset)
+            ]
+            .align_y(iced::Center),
+            row![
+                text("GIAI ĐOẠN").width(145),
+                text("AGENT").width(Fill),
+                text("MODEL").width(148),
+                text("HƯỚNG DẪN").width(110)
+            ]
+            .spacing(12)
+        ]
+        .spacing(11);
+        for (i, p) in settings.profiles.iter().enumerate() {
+            let mut roles = agents::ROLES.map(String::from).to_vec();
+            if let Some((name, _)) = &p.custom {
+                roles.push(name.clone());
+            }
+            let stage: Element<'_, Msg> = if matches!(i, agents::REVIEW | agents::QA) {
+                checkbox(
+                    agents::STAGES[i],
+                    if i == agents::REVIEW {
+                        settings.review
+                    } else {
+                        settings.qa
+                    },
+                )
+                .on_toggle(move |v| Msg::AgentCheck(i, v))
+                .size(17)
+                .text_size(15)
+                .width(145)
+                .into()
+            } else {
+                text(agents::STAGES[i])
+                    .size(15)
+                    .font(BOLD)
+                    .width(145)
+                    .into()
+            };
+            rows = rows.push(
+                row![
+                    stage,
+                    pick_list(roles, Some(p.role.clone()), move |s| Msg::AgentEdit(
+                        i, false, s
+                    ))
+                    .text_size(15)
+                    .padding(9)
+                    .style(style::select)
+                    .width(Fill),
+                    pick_list(
+                        agents::MODELS.map(String::from),
+                        Some(p.model.clone()),
+                        move |s| Msg::AgentEdit(i, true, s)
+                    )
+                    .text_size(15)
+                    .padding(9)
+                    .style(style::select)
+                    .width(148),
+                    button(text("Chọn .md").size(14))
+                        .style(style::ghost)
+                        .padding([9, 14])
+                        .on_press(Msg::AgentPick(i))
+                        .width(110)
+                ]
+                .spacing(12)
+                .align_y(iced::Center),
+            );
+        }
+        rows=rows.push(text("Đánh dấu Review hoặc Kiểm thử để chạy thêm phiên độc lập. Phân tích AI và build APK vẫn bật theo từng dự án. Tệp .md chỉ cung cấp nội dung hướng dẫn.").size(14).color(SUB));
+        let dirty = settings != &a.data.agents;
+        let controls = row![
+            text(if dirty { "Chưa lưu" } else { "Đã lưu" })
+                .color(if dirty {
+                    style::AMBER
+                } else {
+                    style::accent(Done)
+                })
+                .size(14),
+            horizontal_space(),
+            button("Đặt lại").style(button::text).on_press(Msg::Agents),
+            button(text("Lưu cấu hình").font(BOLD))
+                .style(style::main_button)
+                .padding([11, 18])
+                .on_press_maybe(
+                    (dirty && !a.busy).then(|| Msg::Go(Action::Agents(settings.clone())))
+                )
+        ]
+        .spacing(10)
+        .align_y(iced::Center);
+        return layout(
+            container(
+                column![
+                    scrollable(rows.padding(iced::Padding::new(0.).right(16.)))
+                        .height(Fill)
+                        .style(style::scroll),
+                    controls
+                ]
+                .spacing(12),
+            )
+            .width(Fill)
+            .height(Fill)
+            .padding(20)
+            .style(style::panel)
+            .into(),
+        );
+    }
+    if !a.links && a.data.jobs.is_empty() && a.data.team.is_empty() {
+        if a.setup {
+            let ready = can_connect(a);
+            let form=column![
+                text("Kết nối ClickUp").font(BOLD).size(25),
+                credentials(a),
+                text("TaskBot tự tìm Workspace. Token được lưu trong kho bảo mật sau khi đồng bộ thành công.").size(14).color(SUB),
+                row![
+                    button("Quay lại")
+                        .style(style::ghost)
+                        .padding([11, 16])
+                        .on_press(Msg::Page(false)),
+                    horizontal_space(),
+                    button(
+                        text(if a.busy {
+                            "Đang kết nối…"
+                        } else {
+                            "Kết nối"
+                        })
+                        .font(BOLD)
+                    )
+                    .style(style::main_button)
+                    .padding([11, 17])
+                    .on_press_maybe(ready.then_some(Msg::Connect))
+                ]
+                .align_y(iced::Center)
+            ]
+            .spacing(13)
+            .width(Fill);
+            let intro = column![
+                bot::avatar(a.t, a.motion && a.focused, a.busy, CYAN, 158.),
+                text("Tìm công việc của bạn").size(18).font(BOLD),
+                text("Sau khi kết nối, bạn có thể chọn dự án và liên kết với thư mục trên máy.")
+                    .size(15)
+                    .color(SUB)
+                    .width(260)
+                    .center()
+            ]
+            .align_x(iced::Center)
+            .spacing(12)
+            .width(Fill);
+            return layout(
+                container(
+                    container(
+                        row![
+                            intro,
+                            container(form).style(style::panel).padding(24).width(Fill)
+                        ]
+                        .align_y(iced::Center)
+                        .spacing(24),
+                    )
+                    .max_width(890)
+                    .padding(26),
+                )
+                .center(Fill)
+                .style(style::hero)
+                .into(),
+            );
+        }
+        let hello = column![
+            text("Công việc ClickUp\ntrên máy của bạn")
+                .size(36)
+                .font(BOLD)
+                .line_height(iced::widget::text::LineHeight::Relative(1.18)),
+            text("Kết nối Workspace để xem task, phân tích yêu cầu và mở phiên Claude.")
+                .size(16)
+                .color(SUB)
+                .line_height(iced::widget::text::LineHeight::Relative(1.45)),
+            button(text("Kết nối ClickUp").size(16).font(BOLD))
+                .padding([14, 23])
+                .style(style::main_button)
+                .on_press(Msg::Setup)
+        ]
+        .spacing(19)
+        .width(Fill);
+        let greeting = row![
+            hello,
+            bot::avatar(a.t, a.motion && a.focused, a.busy, CYAN, 236.)
+        ]
+        .align_y(iced::Center)
+        .spacing(10);
+        return layout(
+            container(container(greeting).max_width(910).padding(34))
+                .center(Fill)
+                .style(style::hero)
+                .into(),
+        );
+    }
+    let mut left = column![
+        text(if a.links { "Dự án" } else { "Công việc" })
+            .size(24)
+            .font(BOLD),
+        text_input(
+            if a.links {
+                "Tìm dự án hoặc ID"
+            } else {
+                "Tìm task, dự án hoặc ID"
+            },
+            &a.query
+        )
+        .style(style::field)
+        .on_input(|v| Msg::Set(11, v))
+        .padding([9, 10])
+    ]
+    .spacing(10);
+    let mut bar = row![].spacing(12).align_y(iced::Center);
+    let mut detail_head = column![];
+    let mut right = column![].spacing(12);
+    let mut list = column![].spacing(9);
+    let q = a.query.to_lowercase();
+    if a.links {
+        left = left.push(
+            button("+  Liên kết mới")
+                .style(style::ghost)
+                .padding([9, 12])
+                .width(Fill)
+                .on_press(Msg::Edit(String::new())),
+        );
+        left = left.push(
+            pick_list(
+                vec![
+                    "Tất cả".to_string(),
+                    "Đã liên kết".into(),
+                    "Chưa liên kết".into(),
+                ],
+                Some(a.project_filter.clone()),
+                Msg::ProjectFilter,
+            )
+            .style(style::select)
+            .padding(9)
+            .width(Fill),
+        );
+        let choices = link_choices(&a.data);
+        let mut counts = [0usize; 2];
+        let mut shown = 0;
+        for choice in &choices {
+            if !choice.to_string().to_lowercase().contains(&q) {
+                continue;
+            }
+            counts[choice.linked as usize] += 1;
+            if a.project_filter != "Tất cả" && a.project_filter != choice.label() {
+                continue;
+            }
+            shown += 1;
+            list = list.push(
+                button(
+                    column![
+                        row![
+                            style::project_mark(&choice.id, &choice.name),
+                            text(choice.name.clone())
+                                .size(16)
+                                .font(BOLD)
+                                .color(FG)
+                                .width(Fill)
+                        ]
+                        .spacing(9)
+                        .align_y(iced::Center),
+                        row![
+                            style::badge(choice.label(), choice.color()),
+                            horizontal_space(),
+                            text(choice.id.clone()).size(12).color(SUB)
+                        ]
+                        .spacing(5)
+                        .align_y(iced::Center)
+                    ]
+                    .spacing(7),
+                )
+                .width(Fill)
+                .padding(11)
+                .style(style::item(a.form.id == choice.id))
+                .on_press(Msg::Edit(choice.id.clone())),
+            );
+        }
+        left = left.push(
+            row![
+                text(format!("{} đã liên kết", counts[1]))
+                    .size(13)
+                    .font(BOLD)
+                    .color(style::accent(Done)),
+                horizontal_space(),
+                text(format!("{} chưa liên kết", counts[0]))
+                    .size(13)
+                    .font(BOLD)
+                    .color(style::AMBER)
+            ]
+            .align_y(iced::Center),
+        );
+        if shown == 0 {
+            list = list.push(
+                text(if choices.is_empty() {
+                    "Đồng bộ để tải danh sách dự án."
+                } else {
+                    "Không có dự án phù hợp."
+                })
+                .color(SUB)
+                .size(14),
+            );
+        }
+        let connected = !a.data.team.is_empty();
+        let workspace = if a.data.workspace_name.is_empty() {
+            &a.data.team
+        } else {
+            &a.data.workspace_name
+        };
+        let p = a.form.clone();
+        let current = a.data.projects.iter().find(|x| x.id == p.id);
+        let mut head = column![
+            text(if a.show_accounts {
+                "Kiểm thử"
+            } else {
+                "Workspace ClickUp"
+            })
+            .size(13)
+            .font(BOLD)
+            .color(style::CHROME_ACCENT),
+            text(if a.show_accounts {
+                "Tài khoản test"
+            } else if connected {
+                workspace
+            } else {
+                "Kết nối ClickUp"
+            })
+            .size(25)
+            .font(BOLD)
+            .color(style::CHROME_TEXT)
+        ]
+        .spacing(6)
+        .width(Fill);
+        if connected && !a.show_accounts {
+            head = head.push(
+                button(
+                    text(if a.edit_token {
+                        "Đóng"
+                    } else {
+                        "Đổi token"
+                    })
+                    .size(14)
+                    .color(style::CHROME_ACCENT),
+                )
+                .padding([5, 0])
+                .style(style::header_button(false))
+                .on_press(Msg::EditToken),
+            );
+        }
+        if a.show_accounts {
+            head = head.push(
+                button(
+                    text("Quay lại cấu hình")
+                        .size(14)
+                        .color(style::CHROME_ACCENT),
+                )
+                .padding([5, 0])
+                .style(style::header_button(false))
+                .on_press(Msg::Accounts),
+            );
+        }
+        right = right.push(
+            container(
+                row![
+                    head,
+                    bot::avatar(a.t, a.motion && a.focused, a.busy, CYAN, 72.)
+                ]
+                .align_y(iced::Center),
+            )
+            .padding([9, 16])
+            .width(Fill)
+            .style(style::assistant),
+        );
+        if !a.show_accounts {
+            if !connected || a.edit_token {
+                right = right.push(
+                    row![
+                        credentials(a),
+                        button(if connected {
+                            "Cập nhật token"
+                        } else {
+                            "Kết nối"
+                        })
+                        .padding([10, 12])
+                        .style(style::main_button)
+                        .on_press_maybe(can_connect(a).then_some(Msg::Connect))
+                    ]
+                    .align_y(iced::Center)
+                    .spacing(10),
+                );
+            }
+        }
+        if a.show_accounts {
+            if let Some(saved) = current {
+                right=right.push(text(format!("Dự án {}   •   Bộ test {}",saved.id,saved.runner))).push(text("Mỗi vai trò có một tài khoản riêng trong kho hệ điều hành. Lưu lại cùng tên để thay đổi.").size(14));
+                for role in &saved.roles {
+                    let key = format!("forget/{role}");
+                    right = right.push(row![
+                        text(role).width(Fill),
+                        if a.confirm == key {
+                            go(
+                                "Xác nhận xóa",
+                                Action::Forget(saved.id.clone(), role.clone()),
+                            )
+                            .style(button::danger)
+                        } else {
+                            button("Xóa")
+                                .on_press(Msg::Confirm(key))
+                                .style(button::text)
+                        }
+                    ]);
+                }
+                right = right
+                    .push(
+                        text_input("Vai trò, ví dụ QA", &a.role)
+                            .padding(9)
+                            .style(style::field)
+                            .padding(9)
+                            .on_input(|s| Msg::Set(15, s)),
+                    )
+                    .push(
+                        text_input("Tên đăng nhập", &a.username)
+                            .padding(9)
+                            .style(style::field)
+                            .padding(9)
+                            .on_input(|s| Msg::Set(16, s)),
+                    )
+                    .push(
+                        text_input("Mật khẩu test", &a.pass)
+                            .padding(9)
+                            .secure(true)
+                            .style(style::field)
+                            .padding(9)
+                            .on_input(|s| Msg::Set(17, s)),
+                    );
+                bar = bar.push(
+                    button("Lưu vào kho bảo mật")
+                        .style(style::main_button)
+                        .padding([10, 16])
+                        .on_press_maybe(
+                            (!a.busy
+                                && !saved.runner.is_empty()
+                                && !a.role.trim().is_empty()
+                                && !a.username.trim().is_empty()
+                                && !a.pass.is_empty())
+                            .then_some(Msg::Account),
+                        ),
+                );
+                if saved.runner.is_empty() {
+                    right = right.push(text(
+                        "Chọn và lưu bộ test ngoài kho Git trước khi thêm tài khoản.",
+                    ))
+                }
+            } else {
+                right = right.push(text("Lưu liên kết trước khi thêm tài khoản test."))
+            }
+        } else {
+            let selected = choices.iter().find(|w| w.id == p.id).cloned();
+            right = right
+                .push(style::title("Liên kết dự án"))
+                .push(text("Dự án ClickUp").size(15).font(BOLD))
+                .push(
+                    pick_list(choices, selected, |w| Msg::Edit(w.id))
+                        .text_size(15)
+                        .placeholder("Chọn List từ các task đã đồng bộ")
+                        .style(style::select)
+                        .width(Fill)
+                        .padding(11),
+                )
+                .push(text("Thư mục mã nguồn").size(15).font(BOLD))
+                .push(
+                    row![
+                        text_input("Chọn thư mục gốc Git", &p.repo)
+                            .on_input(|s| Msg::Set(1, s))
+                            .style(style::field)
+                            .padding(11),
+                        button("Chọn thư mục")
+                            .style(style::ghost)
+                            .padding(11)
+                            .on_press(Msg::Pick(1))
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center),
+                )
+                .push(
+                    text("Agent tự đọc mã và tài liệu trên nhánh Git hiện tại khi bắt đầu task.")
+                        .size(14)
+                        .color(SUB),
+                )
+                .push(
+                    button(if a.advanced {
+                        "Thu gọn"
+                    } else {
+                        "Nâng cao…"
+                    })
+                    .style(button::text)
+                    .on_press(Msg::Advanced),
+                );
+            if a.advanced {
+                if !a
+                    .data
+                    .projects
+                    .iter()
+                    .any(|saved| saved.id == p.id && saved.repo == p.repo)
+                {
+                    right = right.push(text("Phạm vi ClickUp tùy chỉnh").size(14)).push(
+                        text_input("List ID, folder:ID, space:ID hoặc field:ID:giá_trị", &p.id)
+                            .on_input(|v| Msg::Set(0, v))
+                            .style(style::field)
+                            .padding(9),
+                    );
+                }
+                right = right.push(
+                    row![
+                        style::title("Công cụ và kiểm thử"),
+                        horizontal_space(),
+                        button("Tài khoản test")
+                            .style(style::ghost)
+                            .padding([8, 11])
+                            .on_press(Msg::Accounts)
+                    ]
+                    .align_y(iced::Center),
+                );
+                right = right.push(
+                    checkbox("Build và gửi APK lên ClickUp khi duyệt xong", p.android())
+                        .on_toggle(|v| Msg::Kind(if v { "android_app" } else { "other" }.into())),
+                );
+                if p.android() {
+                    right=right.push(text("Thư mục đầu ra APK").font(BOLD).size(15))
+                        .push(row![text_input("app/build/outputs/apk/debug",&p.apk_dir).on_input(|v|Msg::Set(9,v)).padding(9).style(style::field),button("Chọn thư mục").padding(9).style(style::ghost).on_press(Msg::Pick(9))].spacing(8).align_y(iced::Center))
+                        .push(text("Agent tự chọn lệnh build. TaskBot chỉ gửi khi tìm thấy đúng một APK mới trong thư mục này hoặc thư mục con.").size(14).color(SUB));
+                }
+                right = right.push(
+                    row![
+                        text("Claude CLI").width(165),
+                        text_input("Tự tìm Claude CLI", &p.agent)
+                            .on_input(|s| Msg::Set(4, s))
+                            .style(style::field)
+                            .padding(9),
+                        button("Chọn")
+                            .padding(9)
+                            .style(style::ghost)
+                            .on_press(Msg::Pick(4))
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center),
+                );
+                right = right
+                    .push(
+                        row![
+                            text("Bộ test theo role").width(165),
+                            text_input("Tệp thực thi ngoài kho Git", &p.runner)
+                                .padding(7)
+                                .style(style::field)
+                                .padding(9)
+                                .on_input(|s| Msg::Set(18, s)),
+                            button("Chọn")
+                                .padding([8, 12])
+                                .style(style::ghost)
+                                .on_press(Msg::Pick(18))
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Center),
+                    )
+                    .push(
+                        checkbox("Claude CLI phân tích mã, bình luận và tệp ClickUp", p.ai)
+                            .on_toggle(Msg::Ai),
+                    )
+                    .push(
+                        checkbox(
+                            "Tự tiếp tục khi đúng tester trả lời trong luồng",
+                            p.auto_reply,
+                        )
+                        .on_toggle(Msg::AutoReply),
+                    );
+                right = right
+                    .push(text("Claude CLI dùng phiên đăng nhập Claude.ai trên máy.").size(14));
+            }
+            bar = bar.push(
+                button(text("Lưu liên kết").font(BOLD))
+                    .style(style::main_button)
+                    .padding([11, 18])
+                    .on_press_maybe(
+                        (connected && !a.busy && !p.id.is_empty() && !p.repo.trim().is_empty())
+                            .then(|| Msg::Go(Action::Link(p.clone()))),
+                    ),
+            );
+            if current.is_some() {
+                bar = bar.push(if a.confirm == "remove" {
+                    go("Xác nhận gỡ", Action::Remove(p.id)).style(button::danger)
+                } else {
+                    button("Gỡ liên kết")
+                        .on_press_maybe(current.is_some().then_some(Msg::Confirm("remove".into())))
+                        .style(button::text)
+                });
+            }
+        }
+    } else {
+        let mut filters = vec!["Tất cả".to_string(), "Cần tôi xử lý".into(), "Lỗi".into()];
+        filters.extend(
+            [
+                Link, Analyze, Info, Ready, Start, Run, Audit, Check, Tech, Question, Wait, Roles,
+                Review, Build, Upload, Close, Done,
+            ]
+            .map(|p| p.label().to_string()),
+        );
+        let filters_row = row![
+            column![
+                text("Trạng thái").size(12).color(SUB),
+                pick_list(filters, Some(a.filter.clone()), Msg::Filter)
+                    .style(style::select)
+                    .text_size(14)
+                    .padding(8)
+                    .width(Fill)
+            ]
+            .spacing(4)
+            .width(FillPortion(6)),
+            column![
+                text("Sắp xếp").size(12).color(SUB),
+                pick_list(
+                    ["Ưu tiên", "Hạn gần", "Tên A–Z", "ID"],
+                    Some(a.order),
+                    Msg::Sort
+                )
+                .style(style::select)
+                .text_size(14)
+                .padding(8)
+                .width(Fill)
+            ]
+            .spacing(4)
+            .width(FillPortion(5))
+        ]
+        .spacing(8);
+        list = list.spacing(12);
+        let mut visible = Vec::new();
+        let mut grouped = std::collections::BTreeMap::<String, (String, Vec<&Job>)>::new();
+        for j in &a.data.jobs {
+            let key = project_key(j);
+            let group = grouped
+                .entry(key)
+                .or_insert_with(|| (group_title(j, &a.data), vec![]));
+            if !task_matches(a, j, &group.0, &q) {
+                continue;
+            }
+            group.1.push(j);
+            if a.scope_key.is_empty() || project_key(j) == a.scope_key {
+                visible.push(j);
+            }
+        }
+        let mut groups = grouped.into_iter().collect::<Vec<_>>();
+        groups.sort_by_key(|(key, (name, _))| (name.to_lowercase(), key.clone()));
+        let mut options = vec![Scope(
+            String::new(),
+            format!("Tất cả dự án ({})", groups.len()),
+        )];
+        let mut titles = HashMap::new();
+        for (_, (name, _)) in &groups {
+            *titles.entry(name.to_lowercase()).or_insert(0) += 1;
+        }
+        for (key, (name, mut tasks)) in groups {
+            let folded = q.is_empty() && a.collapsed.contains(&key);
+            let title = if titles[&name.to_lowercase()] > 1 {
+                format!("{name} · {key}")
+            } else {
+                name
+            };
+            options.push(Scope(key.clone(), title.clone()));
+            if tasks.is_empty() || (!a.scope_key.is_empty() && a.scope_key != key) {
+                continue;
+            }
+            let project_color = style::project_color(&key);
+            let head = row![
+                style::project_mark(&key, &title),
+                text(title).size(16).font(BOLD).width(Fill),
+                text(tasks.len()).size(14).font(BOLD),
+                text(if folded { "+" } else { "−" })
+                    .size(18)
+                    .font(style::MEDIUM)
+            ]
+            .spacing(8)
+            .align_y(iced::Center);
+            let mut group = column![button(head)
+                .style(style::project_heading(project_color))
+                .padding([7, 9])
+                .width(Fill)
+                .on_press_maybe(q.is_empty().then_some(Msg::Fold(key)))]
+            .spacing(3);
+            if folded {
+                list = list.push(group);
+                continue;
+            }
+            sort_tasks(
+                &mut tasks,
+                a.order,
+                a.activity.as_ref().map(|x| x.id.as_str()),
+            );
+            for j in tasks {
+                let running = a.activity.as_ref().is_some_and(|x| x.id == j.id);
+                let accent = if running {
+                    STEEL
+                } else if j.inactive {
+                    SUB
+                } else if !j.error.is_empty() {
+                    ROSE
+                } else {
+                    style::accent(j.phase)
+                };
+                let label = if running {
+                    a.activity.as_ref().unwrap().phase
+                } else if j.inactive {
+                    "Không còn được giao"
+                } else if !j.error.is_empty() {
+                    "Lỗi"
+                } else {
+                    j.phase.label()
+                };
+                let session = a.parked.iter().find(|t| t.id == j.id && !t.ended);
+                let terminal_label = session.map(|t| format!("Terminal {}", t.slot + 1));
+                let status_label = terminal_label.unwrap_or_else(|| label.to_owned());
+                let mut status =
+                    row![container(style::status_badge(status_label, accent)).width(Fill)]
+                        .spacing(10)
+                        .align_y(iced::Center);
+                if j.deadline > 0 && j.phase != Done && !j.inactive {
+                    if let Some(time) = chrono::DateTime::from_timestamp_millis(j.deadline as i64) {
+                        status =
+                            status.push(
+                                text(format!(
+                                    "Hạn {}",
+                                    time.with_timezone(&chrono::Local).format("%d/%m")
+                                ))
+                                .size(12)
+                                .color(if j.deadline < now() { ROSE } else { SUB }),
+                            );
+                    }
+                }
+                let current = j.id == a.selected;
+                let marker = container(Space::new(4, 34)).style(move |_| container::Style {
+                    background: current.then_some(project_color.into()),
+                    border: iced::Border {
+                        radius: 3.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                group = group.push(
+                    button(
+                        row![
+                            marker,
+                            column![
+                                text(&j.title)
+                                    .size(15)
+                                    .font(if current { BOLD } else { style::MEDIUM })
+                                    .color(if current { project_color } else { FG })
+                                    .line_height(iced::widget::text::LineHeight::Relative(1.3))
+                                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                                    .width(Fill),
+                                status
+                            ]
+                            .spacing(4)
+                            .width(Fill)
+                        ]
+                        .spacing(10)
+                        .align_y(iced::Center),
+                    )
+                    .padding([8, 10])
+                    .width(Fill)
+                    .style(style::task_row(current, project_color))
+                    .on_press(Msg::Select(j.id.clone())),
+                );
+            }
+            list = list.push(group);
+        }
+        let current = options.iter().find(|o| o.0 == a.scope_key).cloned();
+        left = left
+            .push(
+                pick_list(options, current, |o| Msg::TaskScope(o.0))
+                    .width(Fill)
+                    .padding(8)
+                    .text_size(14)
+                    .style(style::select),
+            )
+            .push(filters_row)
+            .push(
+                text(format!("{} task", visible.len()))
+                    .size(12)
+                    .font(style::MEDIUM)
+                    .color(SUB),
+            );
+        if let Some(j) = visible.iter().find(|j| j.id == a.selected) {
+            let draft = a.drafts.get(&j.id).cloned().unwrap_or_default();
+            let editable =
+                j.start == 0 && !j.inactive && matches!(j.phase, Link | Analyze | Info | Ready);
+            let editor = a.notes.get(&j.id);
+            let note = editor
+                .map(|c| c.text().trim().to_owned())
+                .unwrap_or_else(|| j.note.trim().to_owned());
+            let dirty = editable && note != j.note.trim();
+            let live = a.activity.as_ref().filter(|x| x.id == j.id);
+            let color = if live.is_some() {
+                STEEL
+            } else if j.error.is_empty() {
+                style::accent(j.phase)
+            } else {
+                ROSE
+            };
+            let overview = a.tab == TaskTab::Overview;
+            let analysis_tab = a.tab == TaskTab::Analysis;
+            let project = a.data.projects.iter().find(|p| p.id == j.list);
+            let has_error = live.is_none() && !j.error.is_empty();
+            let claude_failure = has_error
+                .then(|| claude::Failure::from_saved(&j.error))
+                .flatten();
+            let analysis_failed = has_error
+                && editable
+                && (matches!(j.phase, Analyze | Info) || claude_failure.is_some());
+            let saved = project.is_some_and(|p| analysis::session(j, p).is_some());
+            let opts = a.options.get(&j.id).cloned().unwrap_or_default();
+            let project_name = group_title(j, &a.data);
+            let identity_key = project_key(j);
+            let project_color = style::project_color(&identity_key);
+            let identity = row![
+                style::project_mark(&identity_key, &project_name),
+                text(excerpt(&project_name, 32))
+                    .size(15)
+                    .font(BOLD)
+                    .color(project_color)
+                    .width(Fill),
+                text(j.id.clone()).size(14).color(SUB),
+                style::badge(
+                    if j.inactive {
+                        "Đã ngừng giao"
+                    } else if !j.error.is_empty() && live.is_none() {
+                        "Có lỗi"
+                    } else {
+                        live.map(|r| r.phase).unwrap_or(j.phase.label())
+                    },
+                    color
+                )
+            ]
+            .spacing(8)
+            .align_y(iced::Center);
+            let prompt = if j.inactive {
+                "Task này không còn được giao cho bạn."
+            } else if let Some(activity) = live {
+                if activity.phase == "Phân tích" {
+                    "Mình đang phân tích yêu cầu."
+                } else {
+                    "Mình đang xử lý task này."
+                }
+            } else if a.parked.iter().any(|t| t.id == j.id && !t.ended) {
+                "Phiên Claude vẫn đang mở."
+            } else if dirty {
+                "Bạn có ghi chú chưa lưu."
+            } else if !j.inquiry.thread.is_empty() && j.inquiry.reply.is_empty() {
+                "Mình đang chờ tester phản hồi."
+            } else {
+                match j.phase {
+                    Info => "Bạn có thể bổ sung ở Ghi chú hoặc hỏi tester.",
+                    Ready => "Yêu cầu đã rõ. Bạn có thể bắt đầu thực thi.",
+                    Analyze => "Mình sẽ đọc yêu cầu và ghi chú khi bạn phân tích.",
+                    Link => "Liên kết thư mục mã nguồn để mình bắt đầu.",
+                    Wait => "Mình đang chờ tester phản hồi.",
+                    Done => "Task đã hoàn tất.",
+                    Review => "Bạn xem lại thay đổi trước khi duyệt nhé.",
+                    Question => "Bạn kiểm tra câu hỏi trước khi gửi nhé.",
+                    Tech => "Mình cần bạn kiểm tra vướng mắc kỹ thuật.",
+                    Build => "Kiểm tra cấu hình Android trước khi build.",
+                    Upload => "Kiểm tra tệp APK trước khi gửi lên ClickUp.",
+                    _ => "Bạn có thể xem tiến độ trong Nhật ký.",
+                }
+            };
+            let mut meta = if overview {
+                row![
+                    bot::avatar(a.t, a.motion && a.focused, live.is_some(), CYAN, 64.),
+                    column![
+                        text("TaskBot")
+                            .size(13)
+                            .font(BOLD)
+                            .color(style::CHROME_ACCENT),
+                        text(prompt).size(15).color(style::CHROME_TEXT)
+                    ]
+                    .spacing(2)
+                    .width(Fill)
+                ]
+                .spacing(8)
+                .align_y(iced::Center)
+            } else {
+                row![horizontal_space()].align_y(iced::Center)
+            };
+            let shortcut = |label: &'static str, msg: Option<Msg>| {
+                button(text(label).size(13).font(BOLD))
+                    .padding([7, 10])
+                    .style(style::ghost)
+                    .on_press_maybe(msg)
+            };
+            let terminal_shortcut = |label: &'static str, msg: Option<Msg>| {
+                shortcut(label, msg).style(move |theme, status| {
+                    if overview {
+                        style::assistant_button(theme, status)
+                    } else {
+                        style::ghost(theme, status)
+                    }
+                })
+            };
+            if let Some(t) = a.parked.iter().find(|t| t.id == j.id) {
+                meta = meta.push(terminal_shortcut(
+                    "Về phiên đang mở",
+                    Some(Msg::Grid(Some(t.slot))),
+                ));
+            } else if editable && project.is_some() && !analysis_failed {
+                if live.is_some() {
+                    meta = meta.push(terminal_shortcut(
+                        "Xem trực tiếp",
+                        Some(Msg::Watch(Some(j.id.clone()))),
+                    ));
+                } else if saved {
+                    meta = meta.push(terminal_shortcut(
+                        "Mở terminal",
+                        (!a.busy).then_some(Msg::OpenTerm(j.id.clone())),
+                    ));
+                } else {
+                    meta = meta.push(
+                        tooltip(
+                            terminal_shortcut(
+                                "Phân tích với CLI",
+                                (!a.busy && !dirty).then_some(Msg::AnalyzeChat(j.id.clone())),
+                            ),
+                            text("Gửi task và trích đoạn mã cho Claude CLI rồi mở terminal")
+                                .size(13),
+                            tooltip::Position::Bottom,
+                        )
+                        .style(style::panel)
+                        .padding(8),
+                    );
+                }
+            } else if terminal::allowed(j) && (!j.session.is_empty() || (a.busy && j.phase == Run))
+            {
+                meta = meta.push(
+                    tooltip(
+                        terminal_shortcut(
+                            if a.queued.as_ref() == Some(&j.id) {
+                                "Hủy chờ"
+                            } else if a.busy {
+                                "Mở sau lượt này"
+                            } else {
+                                "Mở terminal"
+                            },
+                            Some(Msg::OpenTerm(j.id.clone())),
+                        ),
+                        text("Chat trong nhánh task. Cần kiểm tra lại sau khi mở.").size(13),
+                        tooltip::Position::Bottom,
+                    )
+                    .style(style::panel)
+                    .padding(8),
+                );
+            }
+            let tab = |label: &'static str, mode| {
+                let selected = a.tab == mode;
+                column![
+                    button(
+                        text(label)
+                            .font(if selected { BOLD } else { style::MEDIUM })
+                            .size(14)
+                            .color(if selected { CYAN } else { SUB })
+                            .center()
+                            .width(Fill)
+                    )
+                    .width(Fill)
+                    .padding([10, 1])
+                    .style(style::tab(selected))
+                    .on_press(Msg::TaskTab(mode)),
+                    container(Space::new(Fill, 2)).style(move |_| container::Style::default()
+                        .background(if selected { CYAN } else { style::EDGE }))
+                ]
+                .width(FillPortion(1))
+            };
+            let tabs = row![
+                tab("Tổng quan", TaskTab::Overview),
+                tab("Phân tích", TaskTab::Analysis),
+                tab(
+                    if dirty {
+                        "Ghi chú *"
+                    } else if !j.note.is_empty() {
+                        "Ghi chú •"
+                    } else {
+                        "Ghi chú"
+                    },
+                    TaskTab::Notes
+                ),
+                tab("ClickUp", TaskTab::ClickUp),
+                tab(
+                    if live.is_some() {
+                        "Nhật ký •"
+                    } else {
+                        "Nhật ký"
+                    },
+                    TaskTab::History
+                )
+            ]
+            .spacing(2);
+            detail_head = detail_head.push(
+                column![
+                    identity,
+                    text(&j.title)
+                        .font(BOLD)
+                        .size(29)
+                        .line_height(iced::widget::text::LineHeight::Relative(1.18))
+                        .color(FG)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .width(Fill),
+                    tabs,
+                ]
+                .spacing(10),
+            );
+            if overview {
+                right = right.push(if has_error {
+                    task_error_panel(a, j, project, claude_failure.as_ref())
+                } else {
+                    container(meta)
+                        .padding([7, 12])
+                        .width(Fill)
+                        .style(style::assistant)
+                        .into()
+                });
+            } else if !dirty {
+                bar = bar.push(meta.width(Fill));
+            }
+            if overview {
+                if let Some(activity) = live.filter(|run| run.phase == "Phân tích") {
+                    let mut progress = column![
+                        row![
+                            text(&activity.stage)
+                                .font(BOLD)
+                                .color(STEEL)
+                                .size(16)
+                                .width(Fill),
+                            text(activity.elapsed()).size(16).font(BOLD).color(STEEL)
+                        ]
+                        .spacing(8),
+                        text(format!(
+                            "Đã đọc {} tệp  ·  {} tệp khớp từ khóa",
+                            activity.files, activity.matches
+                        ))
+                        .size(14)
+                    ]
+                    .spacing(7);
+                    if !activity.detail.is_empty() {
+                        progress = progress.push(text(&activity.detail).color(SUB).size(14));
+                    }
+                    right = right.push(
+                        container(progress)
+                            .width(Fill)
+                            .padding(14)
+                            .style(style::tint(STEEL)),
+                    );
+                }
+
+                if let Some(run) = live.filter(|x| x.phase != "Phân tích") {
+                    let latest = a
+                        .sessions
+                        .get(&j.id)
+                        .and_then(|h| h.entries.back())
+                        .and_then(|e| e.split_once('\n').map(|(_, body)| body))
+                        .unwrap_or("Đang xử lý…");
+                    right = right.push(
+                        container(
+                            column![
+                                row![
+                                    text(&run.stage).font(BOLD).color(STEEL).width(Fill),
+                                    text(run.elapsed()).color(STEEL)
+                                ]
+                                .spacing(8),
+                                text(excerpt(latest, 140)).size(14),
+                                shortcut(
+                                    "Xem nhật ký trực tiếp",
+                                    Some(Msg::TaskTab(TaskTab::History))
+                                )
+                            ]
+                            .spacing(9),
+                        )
+                        .width(Fill)
+                        .padding(14)
+                        .style(style::tint(STEEL)),
+                    );
+                }
+                if live.is_none()
+                    && j.start == 0
+                    && !j.desc.trim().is_empty()
+                    && a.confirm != "ask-tester"
+                {
+                    right = right.push(
+                        column![
+                            text("Yêu cầu").size(17).font(BOLD).color(FG),
+                            text(excerpt(&j.desc, 220))
+                                .size(16)
+                                .color(FG)
+                                .line_height(iced::widget::text::LineHeight::Relative(1.45))
+                        ]
+                        .spacing(5),
+                    );
+                }
+            }
+            if analysis_tab && saved && editable {
+                right = right.push(
+                    row![
+                        text("Phiên phân tích Claude")
+                            .font(BOLD)
+                            .size(15)
+                            .width(Fill),
+                        shortcut(
+                            "Cập nhật từ chat",
+                            (!a.busy && !dirty).then_some(Msg::Go(Action::ScanChat(j.id.clone())))
+                        )
+                    ]
+                    .align_y(iced::Center),
+                );
+            }
+            let has_report = !j.report.is_empty() && !matches!(j.phase, Analyze | Link);
+            if analysis_tab && !has_report {
+                right = right.push(
+                    text(if live.is_some() {
+                        "Claude đang phân tích. Báo cáo sẽ hiện ở đây khi hoàn tất."
+                    } else {
+                        "Chưa có báo cáo. Chọn Phân tích lại ở Tổng quan."
+                    })
+                    .color(SUB)
+                    .size(15),
+                );
+            }
+            if has_report && (analysis_tab || (overview && live.is_none() && j.start == 0)) {
+                let details = analysis_tab;
+                let mut tabs = row![text("Gửi tester").font(BOLD).size(17).width(Fill)]
+                    .spacing(6)
+                    .align_y(iced::Center);
+                if !details {
+                    tabs = tabs.push(
+                        button(
+                            text(if a.preview.copied {
+                                "Đã sao chép"
+                            } else {
+                                "Sao chép"
+                            })
+                            .size(14)
+                            .font(BOLD),
+                        )
+                        .style(style::ghost)
+                        .padding([8, 10])
+                        .on_press(Msg::CopyBrief),
+                    );
+                }
+                let waiting = !j.inquiry.thread.is_empty() && j.inquiry.reply.is_empty();
+                let pending = !j.inquiry.tag.is_empty() && j.inquiry.thread.is_empty();
+                let askable =
+                    editable && !details && !waiting && !pending && matches!(j.phase, Info | Ready);
+                if askable {
+                    tabs = tabs.push(
+                        button(text("Hỏi tester").size(14).font(BOLD))
+                            .padding([8, 10])
+                            .style(style::ghost)
+                            .on_press_maybe((!a.busy).then_some(Msg::Confirm("ask-tester".into()))),
+                    );
+                }
+                if !details {
+                    right = right.push(tabs);
+                }
+                if details {
+                    let mut settings = markdown::Settings::with_text_size(16);
+                    settings.h1_size = iced::Pixels(22.);
+                    settings.h2_size = iced::Pixels(19.);
+                    settings.h3_size = iced::Pixels(17.);
+                    let mut palette = markdown::Style::from_palette(style::theme().palette());
+                    palette.inline_code_color = CYAN;
+                    palette.inline_code_highlight.background = iced::Background::Color(style::BG);
+                    let rendered: Element<'_, markdown::Url> =
+                        markdown::view(&a.preview.items, settings, palette);
+                    right = right.push(
+                        container(rendered.map(|_| Msg::IgnoreLink))
+                            .padding(12)
+                            .width(Fill)
+                            .style(style::panel),
+                    );
+                } else {
+                    right = right.push(
+                        container(
+                            text(&a.preview.brief)
+                                .size(16)
+                                .color(FG)
+                                .line_height(iced::widget::text::LineHeight::Relative(1.5)),
+                        )
+                        .padding(14)
+                        .width(Fill)
+                        .style(style::tint(CYAN)),
+                    );
+                }
+                if askable && a.confirm == "ask-tester" {
+                    let key = j.id.clone();
+                    let entered = a
+                        .options
+                        .get(&key)
+                        .map(|x| x.tester.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let recipient = if entered.is_empty() {
+                        j.task_tester.as_str()
+                    } else {
+                        entered
+                    };
+                    let valid = recipient != j.owner
+                        && recipient.parse::<u64>().unwrap_or(0) > 0
+                        && recipient.bytes().all(|b| b.is_ascii_digit());
+                    let hint = if j.task_tester.is_empty() {
+                        "Nhập ID tester ClickUp".into()
+                    } else {
+                        format!("Tester trên task • {}", j.task_tester)
+                    };
+                    right=right.push(container(column![
+                        text("Gửi bình luận trên ClickUp").font(BOLD).size(16),
+                        text("Chỉ gửi nội dung trong khung xanh phía trên và đề nghị trả lời trong luồng. Ghi chú riêng của bạn không được đính kèm.").size(14),
+                        text_input(&hint,entered).on_input(move|s|Msg::Option(key.clone(),2,s)).padding(9).style(style::field),
+                        row![button(text(if valid{format!("Gửi cho tester {recipient}")}else{"Chọn người nhận".into()}).size(14)).style(style::main_button).padding(10).on_press_maybe((valid&&!a.busy).then(||Msg::Go(Action::AskBrief(j.id.clone(),j.revision,recipient.into(),a.preview.brief.clone())))),
+                            button("Hủy").style(button::text).on_press(Msg::Confirm(String::new()))].align_y(iced::Center).spacing(8)
+                    ].spacing(8)).width(Fill).padding(12).style(style::panel));
+                }
+            }
+            if overview {
+                if !j.inquiry.tag.is_empty() && j.start == 0 {
+                    if j.inquiry.thread.is_empty() {
+                        right=right.push(text("Chưa xác nhận được kết quả gửi. Bot sẽ kiểm tra và không tự gửi lại.").color(style::AMBER).size(14))
+                    .push(go("Kiểm tra bình luận",Action::AskBrief(j.id.clone(),j.revision,String::new(),String::new())).style(style::ghost));
+                    } else if j.inquiry.reply.is_empty() {
+                        right = right.push(
+                            text(format!(
+                                "Đã gửi trên ClickUp · Chờ tester {} trả lời",
+                                j.inquiry.tester
+                            ))
+                            .color(STEEL)
+                            .size(14),
+                        );
+                    } else {
+                        right = right
+                            .push(
+                                text(format!("Tester {} đã trả lời", j.inquiry.tester)).font(BOLD),
+                            )
+                            .push(text(&j.inquiry.reply).size(15));
+                    }
+                }
+            }
+            if editable {
+                if let Some(content) = editor.filter(|_| a.tab == TaskTab::Notes) {
+                    let id = j.id.clone();
+                    let mut field = text_editor(content)
+                        .height((a.size.height * 0.32).clamp(135., 320.))
+                        .padding(11)
+                        .size(15)
+                        .placeholder("Nhập câu trả lời, quy tắc nghiệp vụ hoặc kết quả mong đợi…");
+                    if !a.busy {
+                        field = field.on_action(move |action| Msg::NoteEdit(id.clone(), action));
+                    }
+                    let state = if dirty {
+                        "Chưa lưu"
+                    } else if !j.note.is_empty() {
+                        "Đã lưu trên máy"
+                    } else {
+                        "Riêng tư"
+                    };
+                    right=right.push(column![
+                        row![text("Ghi chú riêng").font(BOLD).size(16),horizontal_space(),style::badge(state,if dirty{style::AMBER}else{CYAN})].align_y(iced::Center),
+                        field,
+                        text("Agent sẽ đọc khi phân tích và thực thi. Không cập nhật mô tả ClickUp.").size(13).color(SUB)
+                    ].spacing(7));
+                }
+                if dirty {
+                    if j.phase != Link {
+                        bar = bar.push(go(
+                            "Lưu và phân tích lại",
+                            Action::Note(j.id.clone(), j.revision, note.clone(), true),
+                        ));
+                    }
+                    bar = bar.push(
+                        go(
+                            "Lưu riêng",
+                            Action::Note(j.id.clone(), j.revision, note, false),
+                        )
+                        .style(style::ghost),
+                    );
+                }
+            }
+
+            if a.tab == TaskTab::Notes && !editable {
+                right = right.push(style::title("Ghi chú riêng")).push(
+                    text(if j.note.is_empty() {
+                        "Chưa có ghi chú cho task này."
+                    } else {
+                        j.note.as_str()
+                    })
+                    .size(15),
+                );
+            }
+            if a.tab == TaskTab::History {
+                if let Some(h) = a.sessions.get(&j.id).filter(|h| !h.entries.is_empty()) {
+                    let open = h.toggle.unwrap_or(live.is_some());
+                    let mut panel = column![row![
+                        text(if let Some(run) = live {
+                            format!("Claude · Trực tiếp  {}", run.elapsed())
+                        } else {
+                            "Nhật ký phiên Claude".into()
+                        })
+                        .font(BOLD)
+                        .color(STEEL)
+                        .size(16)
+                        .width(Fill),
+                        button(
+                            text(if open {
+                                "Thu gọn".into()
+                            } else {
+                                format!("Xem chi tiết ({})", h.entries.len())
+                            })
+                            .size(13)
+                        )
+                        .style(style::navigation(false))
+                        .on_press(Msg::Session(j.id.clone(), !open))
+                    ]
+                    .align_y(iced::Center)]
+                    .spacing(8);
+                    if open {
+                        let mut rows = column![].spacing(10);
+                        for entry in &h.entries {
+                            let (stamp, body) = entry.split_once('\n').unwrap_or(("", entry));
+                            let mut block = column![text(stamp).size(12).color(SUB)].spacing(3);
+                            if ["Edit ", "Write ", "MultiEdit "]
+                                .iter()
+                                .any(|prefix| body.starts_with(prefix))
+                            {
+                                for line in body.lines() {
+                                    let color = if line.starts_with("+ ") {
+                                        iced::Color::from_rgb8(0, 112, 78)
+                                    } else if line.starts_with("− ") {
+                                        ROSE
+                                    } else {
+                                        FG
+                                    };
+                                    block = block.push(
+                                        text(line)
+                                            .font(iced::Font::MONOSPACE)
+                                            .size(13)
+                                            .color(color),
+                                    );
+                                }
+                            } else {
+                                block = block.push(text(body).size(14).color(FG))
+                            }
+                            rows = rows.push(block);
+                        }
+                        if let Some(run) = live.filter(|run| !run.partial.is_empty()) {
+                            rows = rows.push(column![
+                                text("Claude đang viết…").size(12).color(STEEL),
+                                text(&run.partial).size(14)
+                            ]);
+                        }
+                        panel = panel
+                            .push(
+                                scrollable(
+                                    rows.width(Fill).padding(iced::Padding::new(0.).right(14)),
+                                )
+                                .height(284)
+                                .anchor_bottom(),
+                            )
+                            .push(
+                                text("Chỉ hiển thị trên máy đến khi thoát ứng dụng")
+                                    .size(12)
+                                    .color(SUB),
+                            );
+                    }
+                    right = right.push(
+                        container(panel)
+                            .padding(12)
+                            .width(Fill)
+                            .style(style::tint(STEEL)),
+                    );
+                }
+
+                if !j.output.is_empty() {
+                    right = right
+                        .push(style::title("Kết quả thực thi đầy đủ"))
+                        .push(text(&j.output).size(15));
+                }
+                right = right.push(style::title("Mã nguồn"));
+                if let Some(p) = j.cfg.as_ref().or(project) {
+                    let line = |key: &'static str, value: String| {
+                        row![
+                            text(key).size(14).color(SUB).width(104),
+                            text(value).size(14).width(Fill)
+                        ]
+                        .spacing(6)
+                    };
+                    let mut repo = column![line("Thư mục", p.repo.clone())].spacing(8);
+                    if j.start > 0 {
+                        repo = repo
+                            .push(line("Nhánh gốc", p.branch.clone()))
+                            .push(line("Nhánh task", format!("ths/{}-{}", j.id, j.start)))
+                            .push(line("Worktree", work(j).display().to_string()));
+                    } else {
+                        repo = repo.push(
+                            text("Nhánh gốc được xác định khi thực thi.")
+                                .size(13)
+                                .color(SUB),
+                        );
+                    }
+                    right = right.push(
+                        container(repo)
+                            .padding(12)
+                            .width(Fill)
+                            .style(style::tint(CYAN)),
+                    );
+                } else {
+                    right = right.push(text("Chưa liên kết dự án.").color(SUB));
+                }
+                if !j.passed.is_empty() {
+                    right = right.push(text(format!("Đã kiểm thử • {}", j.passed.join(", "))))
+                }
+                if !j.log.is_empty() {
+                    right = right
+                        .push(style::title("Lịch sử task"))
+                        .push(text(j.log.join("\n")).size(14))
+                }
+            }
+            if a.tab == TaskTab::ClickUp {
+                right = right
+                    .push(
+                        row![
+                            style::title("Yêu cầu ClickUp"),
+                            horizontal_space(),
+                            style::badge(&j.remote, CYAN)
+                        ]
+                        .align_y(iced::Center),
+                    )
+                    .push(
+                        row![
+                            text("Ngày tạo").size(14).font(style::MEDIUM),
+                            text(j.created_at.map_or_else(|| "Chưa có dữ liệu".into(), date))
+                                .size(14)
+                        ]
+                        .spacing(10)
+                        .align_y(iced::Center),
+                    )
+                    .push(
+                        text(if j.desc.trim().is_empty() {
+                            "Chưa có mô tả."
+                        } else {
+                            &j.desc
+                        })
+                        .size(15),
+                    );
+                if j.deadline > 0 {
+                    right = right.push(text(format!("Hạn ClickUp • {}", date(j.deadline))))
+                }
+                if j.original_estimate > 0 {
+                    right = right.push(
+                        text(format!(
+                            "Ước lượng trên ClickUp • {} phút",
+                            j.original_estimate / 60000
+                        ))
+                        .size(14),
+                    );
+                }
+                if j.phase == Ready {
+                    if !j.task_tester.is_empty() {
+                        right = right.push(
+                            text(format!("Tester trên task • {}", j.task_tester))
+                                .size(14)
+                                .color(SUB),
+                        );
+                    }
+                    right = right.push(
+                        go("Xem trạng thái ClickUp", Action::Workflow(j.id.clone()))
+                            .style(style::ghost),
+                    );
+                    if !j.workflow.active.is_empty() || !j.workflow.done.is_empty() {
+                        let defaults = j
+                            .workflow
+                            .choose(&TaskOptions::default())
+                            .ok()
+                            .unwrap_or_default();
+                        for (i, label, xs, value, default) in [
+                            (0, "Bắt đầu", &j.workflow.active, &opts.active, defaults.0),
+                            (1, "Hoàn tất", &j.workflow.done, &opts.done, defaults.1),
+                        ] {
+                            let key = j.id.clone();
+                            let current = if value.is_empty() {
+                                default
+                            } else {
+                                value.clone()
+                            };
+                            right = right.push(
+                                row![
+                                    text(label).width(95),
+                                    pick_list(
+                                        xs.clone(),
+                                        xs.iter().find(|v| **v == current).cloned(),
+                                        move |v| Msg::Option(key.clone(), i, v)
+                                    )
+                                    .placeholder("Chọn trạng thái")
+                                    .width(Fill)
+                                    .style(style::select)
+                                    .padding(8)
+                                ]
+                                .align_y(iced::Center),
+                            );
+                        }
+                    }
+                    right = right.push(
+                    text("Khi thực thi, TaskBot tạo worktree và cập nhật trạng thái theo List của task.")
+                        .size(14)
+                        .color(SUB),
+                );
+                }
+                if live.is_none() && !j.file_status.is_empty() {
+                    let sent = j
+                        .file_status
+                        .iter()
+                        .filter(|s| s.ends_with("Đã gửi Claude"))
+                        .count();
+                    right = right.push(
+                        text(format!(
+                            "ClickUp · {} bình luận · {} tệp đã gửi Claude · {} mục chưa gửi",
+                            j.comments.len(),
+                            sent,
+                            j.file_status.len() - sent
+                        ))
+                        .size(13)
+                        .color(if sent == j.file_status.len() {
+                            SUB
+                        } else {
+                            style::AMBER
+                        }),
+                    );
+                }
+                if !j.comments.is_empty() || !j.file_status.is_empty() {
+                    right = right.push(style::title("Trao đổi và tệp ClickUp"));
+                    for item in &j.file_status {
+                        right = right.push(text(item).size(14).color(
+                            if item.ends_with("Đã gửi Claude") {
+                                style::accent(Done)
+                            } else {
+                                style::AMBER
+                            },
+                        ));
+                    }
+                }
+                if !j.watchers.is_empty() {
+                    right =
+                        right.push(text(format!("Theo dõi • {}", j.watchers.join(", "))).size(14))
+                }
+                if j.file_status.is_empty() && !j.attachments.is_empty() {
+                    right = right.push(text(format!("Tệp đính kèm • {}", j.attachments.join(", "))))
+                }
+                for c in &j.comments {
+                    right = right.push(text(c).size(14));
+                }
+            }
+            if overview {
+                if live.is_none() && !j.output.is_empty() {
+                    right = right
+                        .push(style::title(if j.phase == Question {
+                            "Câu hỏi của Agent"
+                        } else {
+                            "Kết quả thực thi"
+                        }))
+                        .push(
+                            text(if matches!(j.phase, Question | Tech) {
+                                j.output.clone()
+                            } else {
+                                excerpt(&j.output, 320)
+                            })
+                            .size(15),
+                        );
+                    if !matches!(j.phase, Question | Tech) && j.output.chars().count() > 320 {
+                        right = right.push(shortcut(
+                            "Xem kết quả đầy đủ",
+                            Some(Msg::TaskTab(TaskTab::History)),
+                        ));
+                    }
+                }
+                if j.phase == Wait || (j.phase == Question && !j.pending.is_empty()) {
+                    right = right.push(text(format!(
+                        "Người nhận ClickUp • {}",
+                        j.cfg.as_ref().unwrap().tester
+                    )));
+                } else if j.phase == Question {
+                    let key = j.id.clone();
+                    right = right
+                        .push(
+                            text(if j.task_tester.is_empty() {
+                                "Chưa xác định được tester. Nhập ID người nhận cho task này.".into()
+                            } else {
+                                format!("Tester trên task • {}", j.task_tester)
+                            })
+                            .size(14),
+                        )
+                        .push(
+                            text_input("ID người nhận nếu cần thay đổi", &opts.tester)
+                                .on_input(move |s| Msg::Option(key.clone(), 2, s))
+                                .style(style::field)
+                                .padding(9),
+                        );
+                }
+                if j.phase == Review && j.passed.is_empty() {
+                    right = right.push(
+                        text("Kết quả do CLI báo cáo. Chưa chạy bộ test độc lập theo vai trò.")
+                            .size(14),
+                    );
+                }
+                if j.phase == Tech || (j.phase == Question && j.pending.is_empty()) {
+                    right = right
+                        .push(
+                            text(if j.phase == Question {
+                                "Tôi tự trả lời thay tester"
+                            } else {
+                                "Chỉ thị của tôi"
+                            })
+                            .font(BOLD),
+                        )
+                        .push(
+                            text_input("Nhập câu trả lời riêng cho Agent", &draft)
+                                .style(style::field)
+                                .padding(10)
+                                .on_input(|s| Msg::Set(12, s)),
+                        );
+                    if j.phase == Question {
+                        right=right.push(text("Nhập câu trả lời để tiếp tục riêng với Agent. Để trống nếu muốn gửi câu hỏi lên ClickUp.").size(14).color(SUB));
+                    }
+                }
+                let label = match j.phase {
+                    Info => "",
+                    Ready => "Thực thi",
+                    Run if !j.session.is_empty() => "Tiếp tục và kiểm tra lại",
+                    Tech => "Xác nhận & tiếp tục",
+                    Review => {
+                        if !j.cfg.as_ref().unwrap().android() {
+                            "Hoàn tất"
+                        } else {
+                            "Build và gửi APK"
+                        }
+                    }
+                    Question if !draft.trim().is_empty() => "Trả lời Agent và tiếp tục",
+                    Question => "Gửi câu hỏi lên ClickUp",
+                    Link | Analyze | Wait | Done => "",
+                    _ => "Tiếp tục bước đang dở",
+                };
+                if j.phase == Link && !dirty {
+                    bar = bar.push(button("Liên kết dự án").on_press(Msg::Edit(j.list.clone())))
+                }
+                if matches!(j.phase, Build | Review | Upload) {
+                    if let Some(cfg) = j.cfg.as_ref().filter(|p| p.android()) {
+                        right = right.push(
+                            text(format!(
+                                "APK • {}",
+                                if j.phase == Upload {
+                                    cfg.apk.clone()
+                                } else {
+                                    cfg.output_folder()
+                                }
+                            ))
+                            .size(14)
+                            .color(SUB),
+                        );
+                        if j.phase == Build && !a.busy {
+                            right = right.push(
+                                button("Đổi thư mục APK cho task này")
+                                    .on_press(Msg::PickOutput(j.id.clone()))
+                                    .style(style::ghost),
+                            );
+                        }
+                    }
+                }
+                if j.phase == Upload && j.pending.is_empty() && !a.busy {
+                    right = right.push(
+                        go("Build lại APK", Action::Rebuild(j.id.clone(), j.revision))
+                            .style(style::ghost),
+                    );
+                }
+                if !j.pending.is_empty() && !a.busy {
+                    right = right.push(text(format!(
+                    "Chưa xác định kết quả gửi {}. Kiểm tra ClickUp trước khi cho phép gửi lại.",
+                    j.pending
+                )));
+                    right = right.push(if a.confirm == "resend" {
+                        go(
+                            "Xác nhận chưa gửi và đối chiếu",
+                            Action::Reconcile(j.id.clone(), j.revision),
+                        )
+                    } else {
+                        button("Tôi đã kiểm tra, chưa thấy trên ClickUp")
+                            .on_press(Msg::Confirm("resend".into()))
+                    });
+                }
+                if !a.busy && !j.inactive && matches!(j.phase, Roles | Review | Audit | Check) {
+                    right = right.push(
+                        go("Yêu cầu sửa tiếp", Action::Revise(j.id.clone(), j.revision))
+                            .style(button::text),
+                    )
+                }
+                if editable
+                    && !analysis_failed
+                    && !dirty
+                    && live.is_none()
+                    && matches!(j.phase, Analyze | Info)
+                {
+                    bar = bar.push(go(
+                        "Phân tích và làm nếu rõ",
+                        Action::ScanRun(j.id.clone(), j.revision, opts.clone()),
+                    ));
+                }
+                if !label.is_empty() && !analysis_failed && !j.inactive && !dirty && live.is_none()
+                {
+                    bar = bar.push(go(
+                        if !j.pending.is_empty() {
+                            "Kiểm tra lại trên ClickUp"
+                        } else {
+                            label
+                        },
+                        Action::Act(j.id.clone(), j.revision, draft, 0, opts),
+                    ))
+                }
+                if !dirty && editable && live.is_none() && j.phase != Link {
+                    bar = bar.push(if analysis_failed {
+                        let action = if claude_failure.is_some() {
+                            Action::ScanChat(j.id.clone())
+                        } else {
+                            Action::Scan(j.id.clone())
+                        };
+                        go("Thử lại phân tích", action)
+                    } else {
+                        go("Phân tích lại", Action::Scan(j.id.clone())).style(style::ghost)
+                    });
+                }
+            }
+            if overview && live.is_some() {
+                bar = bar.push(
+                    text("Bạn có thể xem task khác trong lúc mình làm việc.")
+                        .color(SUB)
+                        .size(14),
+                );
+            }
+            if !overview && !dirty {
+                bar = bar.push(shortcut(
+                    "Về tổng quan",
+                    Some(Msg::TaskTab(TaskTab::Overview)),
+                ));
+            }
+        } else {
+            if !a.data.jobs.is_empty() {
+                let (title, guide) = if visible.is_empty() {
+                    (
+                        "Không tìm thấy task",
+                        "Thử đổi dự án, trạng thái hoặc từ khóa.",
+                    )
+                } else {
+                    (
+                        "Chưa chọn task",
+                        "Chọn một task trong danh sách để xem chi tiết.",
+                    )
+                };
+                right = right
+                    .push(text(title).size(25).font(BOLD))
+                    .push(text(guide).size(15).color(SUB));
+            } else {
+                if !a.data.team.is_empty() {
+                    right = right.push(text("Chưa có task đang mở được giao cho bạn.").size(20));
+                } else {
+                    right=right.push(text("Bắt đầu với ClickUp").size(28)).push(text("Kết nối Workspace để lấy các task đang mở được giao cho bạn. Sau đó chọn List và liên kết kho Git trên máy.")).push(button("Thiết lập kết nối").on_press(Msg::Page(true)))
+                }
+            }
+        }
+    }
+    let body = row![
+        container(
+            left.push(
+                scrollable(list.padding(iced::Padding::new(0.).right(10.)))
+                    .id(scrollable::Id::new("task-list"))
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new().width(6.).scroller_width(6.)
+                    ))
+                    .style(style::scroll)
+                    .height(Fill)
+            )
+        )
+        .width(FillPortion(2))
+        .height(Fill)
+        .style(style::rail)
+        .padding([18, 16]),
+        container(Space::new(1, Fill)).style(style::divider),
+        container(
+            detail_head
+                .push(
+                    scrollable(right.width(Fill).padding(iced::Padding::new(0.).right(8.)))
+                        .id(scrollable::Id::new("details"))
+                        .direction(scrollable::Direction::Vertical(
+                            scrollable::Scrollbar::new().width(6.).scroller_width(6.)
+                        ))
+                        .style(style::scroll)
+                        .height(Fill)
+                )
+                .push(bar)
+                .spacing(12)
+        )
+        .width(FillPortion(5))
+        .height(Fill)
+        .padding([18, 23])
+        .style(style::surface)
+    ]
+    .spacing(0)
+    .height(Fill);
+    layout(body.into())
+}
+#[cfg(all(test, not(feature = "gpu")))]
+mod preview;
+
+#[cfg(all(test, not(feature = "gpu"), target_os = "macos"))]
+use iced_tiny_skia::core;
+#[cfg(all(test, not(feature = "gpu"), target_os = "macos"))]
+#[path = "../vendor/iced_winit/src/ime.rs"]
+mod ime_test;
+#[cfg(all(test, not(feature = "gpu"), target_os = "macos"))]
+#[path = "../vendor/winit/src/platform_impl/macos/vietnamese.rs"]
+mod vietnamese_test;
+
+fn poll_background(a: &mut App) {
+    for _ in 0..96 {
+        let Ok(mut event) = a.events.try_recv() else {
+            break;
+        };
+        if let Some(entry) = event.entry.take() {
+            a.sessions.entry(event.id.clone()).or_default().push(entry);
+        }
+        if a.busy {
+            a.activity = Some(event);
+        }
+    }
+    while let Ok((data, status, busy)) = a.rx.try_recv() {
+        if !busy
+            && data.choices.is_empty()
+            && !data.team.is_empty()
+            && !status.starts_with("Lỗi")
+            && a.busy
+            && a.connecting
+        {
+            a.edit_token = false;
+            a.token.clear();
+            a.chosen = None;
+        }
+        if !busy {
+            a.activity = None;
+            a.connecting = false;
+        }
+        if a.selected.is_empty() {
+            let mut initial = data.jobs.iter().collect::<Vec<_>>();
+            sort_tasks(&mut initial, a.order, None);
+            initial.sort_by_cached_key(|j| (group_title(j, &data).to_lowercase(), j.list.clone()));
+            a.selected = initial.first().map(|j| j.id.clone()).unwrap_or_default()
+        }
+        for j in &data.jobs {
+            if a.data.jobs.iter().any(|old| {
+                old.id == j.id && matches!(old.phase, Tech | Question) && old.phase != j.phase
+            }) {
+                a.drafts.remove(&j.id);
+            }
+        }
+        if a.links
+            && a.selected.len() > 0
+            && a.data
+                .jobs
+                .iter()
+                .any(|x| x.id == a.selected && x.phase == Link)
+            && data
+                .jobs
+                .iter()
+                .any(|x| x.id == a.selected && x.phase != Link && x.list == a.form.id)
+        {
+            std::mem::swap(&mut a.query, &mut a.other_query);
+            a.links = false;
+            a.filter = "Tất cả".into();
+        }
+        if a.setup && !data.team.is_empty() {
+            a.setup = false;
+            a.links = true;
+        }
+        let changed = a
+            .data
+            .jobs
+            .iter()
+            .find(|j| j.id == a.selected)
+            .map(|j| (&j.report, &j.tester_brief, j.phase))
+            != data
+                .jobs
+                .iter()
+                .find(|j| j.id == a.selected)
+                .map(|j| (&j.report, &j.tester_brief, j.phase));
+        if !a.scope_key.is_empty() && !data.jobs.iter().any(|j| project_key(j) == a.scope_key) {
+            a.scope_key.clear();
+        }
+        #[cfg(target_os = "macos")]
+        if a.data.team.is_empty() && !data.team.is_empty() {
+            pet::prepare(true);
+        }
+        let new_alerts = if a.watch.is_some() {
+            a.pet.tester_replies(&a.data, &data)
+        } else {
+            a.pet.sync(&a.data, &data)
+        };
+        a.pet.announce(new_alerts);
+        a.data = data;
+        if changed {
+            refresh_preview(a);
+        }
+        a.busy = busy;
+        a.failure = status.starts_with("Lỗi •") || status.starts_with("Không mở được");
+        a.status = status
+    }
+    if !a.busy {
+        a.watching = None;
+        if let Ok(term) = a.terminal_rx.try_recv() {
+            if let Some(current) = a.terminal.take() {
+                a.parked.push(current);
+            }
+            let mut term = term;
+            term.slot = (0..4)
+                .find(|slot| a.parked.iter().all(|t| t.slot != *slot))
+                .unwrap();
+            a.zoom = false;
+            #[cfg(not(target_os = "macos"))]
+            term.resize(a.size.width, a.size.height);
+            a.queued = None;
+            if !term.id.is_empty() {
+                a.selected = term.id.clone();
+                refresh_preview(a);
+            }
+            a.terminal = Some(term);
+            return;
+        }
+        if let Some(id) = a.queued.take() {
+            if !a.failure
+                && a.selected == id
+                && !a.links
+                && !a.setup
+                && a.editing_agents.is_none()
+                && !a.show_accounts
+            {
+                if a.terminal.is_some() {
+                    update(a, Msg::TermList);
+                }
+                update(a, Msg::OpenTerm(id));
+            }
+            return;
+        }
+    }
+    let fast_import = a.watch.as_ref().is_some_and(|watch| watch.needs_import)
+        && a.last.elapsed() >= Duration::from_secs(3);
+    if !a.benchmark
+        && !a.busy
+        && !a.data.team.is_empty()
+        && (fast_import || a.last.elapsed() > Duration::from_secs(120))
+    {
+        update(a, Msg::Go(Action::Sync(vec![])));
+    }
+}
