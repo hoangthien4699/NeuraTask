@@ -144,7 +144,7 @@ impl Api {
                 j.original_estimate = id(&t["time_estimate"]).parse().unwrap_or(0);
                 let title_changed = j.title != id(&t["name"]);
                 j.title = id(&t["name"]);
-                j.remote = id(&t["status"]["status"]);
+                Self::apply_task_status(j, t);
                 if j.start == 0 && !j.inquiry.thread.is_empty() && j.inquiry.reply.is_empty() {
                     if let Ok(r) = self.get(&format!("comment/{}/reply", j.inquiry.thread)) {
                         if let Some(answer) = reply(&r, &j.inquiry.tester, &d.me) {
@@ -202,6 +202,18 @@ impl Api {
         Ok(())
     }
 
+    fn apply_task_status(job: &mut Job, task: &V) {
+        let status = id(&task["status"]["status"]);
+        if status.trim().is_empty() {
+            return;
+        }
+        let color = id(&task["status"]["color"]);
+        if job.remote != status || !color.is_empty() {
+            job.remote_color = color;
+        }
+        job.remote = status;
+    }
+
     pub fn watch_tasks(&self, previous: &Data) -> Result<Data> {
         use std::time::{Duration, Instant};
 
@@ -243,7 +255,7 @@ impl Api {
                 if job.list.is_empty() {
                     job.list = id(&task["list"]["id"]);
                 }
-                job.remote = id(&task["status"]["status"]);
+                Self::apply_task_status(job, task);
                 job.updated = id(&task["date_updated"]);
                 job.clickup_listed = Some(true);
                 job.inactive = false;
@@ -290,10 +302,7 @@ impl Api {
                         self.omitted_task(&j.id, remaining.min(std::time::Duration::from_secs(3)))
                     {
                         if let Some(task) = task {
-                            let status = id(&task["status"]["status"]);
-                            if !status.is_empty() {
-                                j.remote = status;
-                            }
+                            Self::apply_task_status(j, &task);
                             let updated = id(&task["date_updated"]);
                             if !updated.is_empty() {
                                 j.updated = updated;
@@ -873,7 +882,7 @@ mod simulations {
             ("GET /team/1/task", json!({"tasks":[]})),
             (
                 "GET /task/abc",
-                json!({"id":"abc","status":{"status":"Closed","type":"closed"}}),
+                json!({"id":"abc","status":{"status":"Closed","type":"closed","color":"#008844"}}),
             ),
             ("GET /user", json!({"user":{"id":7}})),
             ("GET /team/1/task", json!({"tasks":[]})),
@@ -893,6 +902,7 @@ mod simulations {
         api.sync(&mut data).unwrap();
         assert!(data.jobs[0].inactive);
         assert_eq!(data.jobs[0].remote, "Closed");
+        assert_eq!(data.jobs[0].remote_color, "#008844");
         let mut pet = crate::pet::Pet::default();
         assert_eq!(pet.sync(&previous, &data), 1);
         assert_eq!(pet.alerts[0].message(), "Đã chuyển sang Closed");

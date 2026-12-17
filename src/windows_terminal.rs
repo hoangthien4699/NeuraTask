@@ -36,6 +36,7 @@ struct Pane {
 }
 #[derive(Default)]
 struct Desktop {
+    drawer_width: i32,
     panes: BTreeMap<usize, Pane>,
     zoom: isize,
 }
@@ -55,15 +56,18 @@ impl Desktop {
             }
             let mut rect = RECT::default();
             // The parent belongs to iced. All WebView operations run on its UI thread.
-            let top = unsafe {
+            let dpi = unsafe {
                 if GetClientRect(pane.parent, &mut rect) == 0 { continue; }
-                (58 * GetDpiForWindow(pane.parent) as i32 + 48) / 96
+                GetDpiForWindow(pane.parent) as i32
             };
+            let px = |points| (points * dpi + 48) / 96;
+            let top = px(if standalone() { 58 } else { 110 });
+            let bottom = px(if standalone() { 0 } else { 34 });
             let cols = if self.zoom == -1 && count > 1 { 2 } else { 1 };
             let rows = if self.zoom == -1 && count > 2 { 2 } else { 1 };
             let i = if self.zoom == -1 { index as i32 } else { 0 };
-            let w = rect.right / cols;
-            let h = (rect.bottom - top) / rows;
+            let w = (rect.right - px(self.drawer_width)) / cols;
+            let h = (rect.bottom - top - bottom) / rows;
             if w < 1 || h < 1 { continue; }
             let x = i % cols * w;
             let y = top + i / cols * h;
@@ -136,6 +140,13 @@ fn create(handle: WindowHandle<'_>, title: &str, slot: usize) -> anyhow::Result<
         .with_html(html)
         .build_as_child(&handle)?;
     Ok(Pane { view, parent: win.hwnd.get() as HWND, inbox, bounds: None })
+}
+
+pub fn reserve_drawer(width: f64) {
+    DESKTOP.with_borrow_mut(|desktop| {
+        desktop.drawer_width = width as i32;
+        desktop.arrange(None);
+    });
 }
 
 pub fn mount(slot: usize, title: String) -> iced::Task<Msg> {

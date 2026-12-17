@@ -12,6 +12,12 @@ extern "C" {
     fn ths_mount(view: *mut c_void, slot: usize, title: *const std::ffi::c_char) -> bool;
     fn ths_unmount(slot: usize);
     fn ths_layout(zoom: isize, focus: usize);
+    fn ths_reserve_drawer(width: f64);
+    fn ths_take_zoom() -> isize;
+    fn ths_dark_mode() -> bool;
+    fn ths_install_glass(view: *mut c_void, dark: bool) -> bool;
+    fn ths_window_appearance(view: *mut c_void, dark: bool);
+    fn ths_reduce_motion() -> bool;
     fn ths_feed(slot: usize, bytes: *const u8, length: usize);
     fn ths_drain(slot: usize, bytes: *mut u8, capacity: usize, grid: *mut u16) -> usize;
     #[cfg(debug_assertions)]
@@ -40,6 +46,41 @@ pub fn mount(slot: usize, title: String) -> iced::Task<Msg> {
             })
         })
     })
+}
+pub fn install_glass(id: iced::window::Id, open_pet: bool, dark: bool) -> iced::Task<Msg> {
+    iced::window::run_with_handle(id, move |handle| {
+        use iced::window::raw_window_handle::RawWindowHandle;
+        let installed = match handle.as_raw() {
+            RawWindowHandle::AppKit(mac) => unsafe { ths_install_glass(mac.ns_view.as_ptr(), dark) },
+            _ => false,
+        };
+        Msg::GlassBackdrop(installed, open_pet)
+    })
+}
+pub fn set_window_appearance(id: iced::window::Id, dark: bool) -> iced::Task<Msg> {
+    iced::window::run_with_handle(id, move |handle| {
+        use iced::window::raw_window_handle::RawWindowHandle;
+        if let RawWindowHandle::AppKit(mac) = handle.as_raw() {
+            unsafe { ths_window_appearance(mac.ns_view.as_ptr(), dark) }
+        }
+        Msg::Stay
+    })
+}
+pub fn take_zoom_request() -> Option<Option<usize>> {
+    match unsafe { ths_take_zoom() } {
+        -2 => None,
+        -1 => Some(None),
+        slot => Some(Some(slot as usize)),
+    }
+}
+pub fn reserve_drawer(width: f64) {
+    unsafe { ths_reserve_drawer(width) }
+}
+pub fn system_dark() -> bool {
+    unsafe { ths_dark_mode() }
+}
+pub fn reduce_motion() -> bool {
+    unsafe { ths_reduce_motion() }
 }
 pub fn unmount(slot: usize) {
     unsafe { ths_unmount(slot) }
@@ -170,6 +211,6 @@ pub fn view(a: &App, t: &terminal::Terminal) -> Element<'static, Msg> {
         .height(58)
         .padding([0, 14])
         .center_y(58)
-        .style(style::header)
+        .style(style::terminal_chrome)
         .into()
 }

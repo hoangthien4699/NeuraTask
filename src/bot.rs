@@ -59,8 +59,8 @@ pub fn avatar(
     draw_avatar(t, follow, busy, accent, height, false)
 }
 
-pub fn floating(t: f32, follow: bool, busy: bool, accent: Color) -> Element<'static, Msg> {
-    draw_avatar(t, follow, busy, accent, 94., true)
+pub fn floating(t: f32, follow: bool, busy: bool, accent: Color, height: f32) -> Element<'static, Msg> {
+    draw_avatar(t, follow, busy, accent, height, true)
 }
 
 fn draw_avatar(

@@ -107,7 +107,7 @@ pub fn inspect(
     context: &str,
     live: &mut Activity,
     blocks: crate::evidence::Blocks,
-) -> Result<(bool, String, String)> {
+) -> Result<(bool, String, String, bool)> {
     let schema = json!({"type":"object","properties":{
         "intent":{"type":"string","enum":["clear","missing","conflicting"]},
         "current":{"type":"string"},"outcome":{"type":"string"},"background":{"type":"string"},
@@ -115,9 +115,9 @@ pub fn inspect(
             "rule":{"type":"string"},"basis":{"type":"string","enum":["explicit","source","unresolved"]},
             "path":{"type":"string"},"excerpt":{"type":"string"},"question":{"type":"string"}
         },"required":["rule","basis","path","excerpt","question"]}},
-        "ready":{"type":"boolean"},"report":{"type":"string"},"tester_summary":{"type":"string"},
+        "ready":{"type":"boolean"},"already_implemented":{"type":"boolean"},"report":{"type":"string"},"tester_summary":{"type":"string"},
         "questions":{"type":"array","maxItems":1,"items":{"type":"string"}}
-    },"required":["intent","current","outcome","background","business_rules","ready","report","tester_summary","questions"]});
+    },"required":["intent","current","outcome","background","business_rules","ready","already_implemented","report","tester_summary","questions"]});
     let data = task_input(j, context);
     let profile = &p.agents.profiles[crate::agents::ANALYZE];
     live.detail = format!("{} · {} · Chỉ đọc dự án", profile.role, profile.model);
@@ -127,7 +127,7 @@ pub fn inspect(
         command.args(["--resume", previous]);
     }
     let prompt = format!("{}\n{DECISION}\n{REPOSITORY_GUIDE}
-Write in Vietnamese. Summarize current behavior in current, confirmed target in outcome and examples in background. Classify intent as clear, missing or conflicting. In business_rules always list at least the requested change and separately every necessary business decision. Use explicit only for a stated requirement, source only for a verified rule with a repository-relative source file path and short exact non-secret code excerpt supporting it. Otherwise use unresolved and give a concrete business question ending with ? in question. Use empty strings for inapplicable fields. No hidden assumptions in report. Set ready=true and questions=[] only for clear intent and zero unresolved decisions. Otherwise set ready=false and put the single most important unanswered question in questions. In report explain evidence, scope, approach and focused verification or blockers. tester_summary is one neutral sentence. Never expose code, paths, secrets, private notes, chat, internal reasoning or logs in tester-facing fields.", profile.prompt()?);
+Write in Vietnamese. Summarize current behavior in current, confirmed target in outcome and examples in background. Classify intent as clear, missing or conflicting. In business_rules always list at least the requested change and separately every necessary business decision. Use explicit only for a stated requirement, source only for a verified rule with a repository-relative source file path and short exact non-secret code excerpt supporting it. Otherwise use unresolved and give a concrete business question ending with ? in question. Use empty strings for inapplicable fields. No hidden assumptions in report. Set ready=true and questions=[] only for clear intent and zero unresolved decisions. Otherwise set ready=false and put the single most important unanswered question in questions. Set already_implemented=true only if the linked source already satisfies the entire confirmed target and no code changes are needed. For that result, keep ready=true, cite at least one exact source excerpt in business_rules that shows the existing implementation, and explain how it meets the target. Otherwise set already_implemented=false. In report explain evidence, scope, approach and focused verification or blockers. tester_summary is one neutral sentence. Never expose code, paths, secrets, private notes, chat, internal reasoning or logs in tester-facing fields.", profile.prompt()?);
     command.args([
         "-p",
         "--json-schema",
@@ -164,7 +164,7 @@ fn source_evidence(repo: &Path, relative: &str, excerpt: &str) -> Option<String>
     Some(format!("{relative}:{}", source[..offset].matches('\n').count() + 1))
 }
 
-fn interpret(result: &serde_json::Value, repo: &Path) -> Result<(bool, String, String)> {
+fn interpret(result: &serde_json::Value, repo: &Path) -> Result<(bool, String, String, bool)> {
     let report = result["report"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -185,6 +185,7 @@ fn interpret(result: &serde_json::Value, repo: &Path) -> Result<(bool, String, S
     let rules = result["business_rules"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut pending = Vec::new();
     let mut verified = String::new();
+    let mut verified_source = false;
     for item in rules {
         let value = |k: &str| item[k].as_str().unwrap_or_default().trim();
         let rule = value("rule");
@@ -194,6 +195,7 @@ fn interpret(result: &serde_json::Value, repo: &Path) -> Result<(bool, String, S
             _ => None,
         };
         if let Some(basis) = evidence.filter(|_| !rule.is_empty() && value("question").is_empty()) {
+            verified_source |= value("basis") == "source";
             verified += &format!("- {rule} ({basis})\n");
         } else {
             pending.push(if !value("question").is_empty() {
@@ -208,7 +210,12 @@ fn interpret(result: &serde_json::Value, repo: &Path) -> Result<(bool, String, S
     let question = question.or_else(|| pending.first().map(String::as_str));
     let ready = !rules.is_empty() && pending.is_empty() && result["ready"] == true && field("intent") == "clear"
         && !outcome.is_empty() && question.is_none();
+    let already_implemented = ready && result["already_implemented"] == true;
+    ensure!(!already_implemented || verified_source, "Claude chưa dẫn mã nguồn xác nhận yêu cầu đã được đáp ứng");
     let mut body = String::new();
+    if already_implemented {
+        body.push_str("### Đã đúng theo yêu cầu\n\nMã nguồn hiện tại đã đáp ứng yêu cầu. Không cần sửa mã.\n\n");
+    }
     for (label, value) in [
         ("Hiện trạng", field("current")),
         ("Kết quả mong muốn", match field("intent") {
@@ -227,6 +234,9 @@ fn interpret(result: &serde_json::Value, repo: &Path) -> Result<(bool, String, S
     }
     body.push_str(report);
     let mut brief = crate::report::format_brief(field("tester_summary"), question.map(str::to_owned).into_iter());
+    if already_implemented {
+        brief = "Mã nguồn hiện tại đã đáp ứng yêu cầu. Không cần sửa mã.".into();
+    }
     if !ready {
         let q = brief.lines().find(|line| line.starts_with("1. ") && line.contains('?'))
             .map(|s| s.trim_start_matches("1. ").to_owned());
@@ -242,7 +252,7 @@ fn interpret(result: &serde_json::Value, repo: &Path) -> Result<(bool, String, S
             }
         }
     }
-    Ok((ready, body, brief))
+    Ok((ready, body, brief, already_implemented))
 }
 
 #[test]
@@ -252,6 +262,7 @@ fn analysis_resume_without_matches() -> Result<()> {
     let dir = crate::engine::home().join("analysis-chat");
     fs::create_dir_all(&dir)?;
     let cli = dir.join("claude");
+    fs::write(dir.join("account.txt"), "Nút đăng xuất hiển thị trong tài khoản")?;
     fs::write(
         &cli,
         r#"#!/bin/sh
@@ -266,7 +277,7 @@ if test -t 0; then
 fi
 cat >/dev/null
 case "$*" in
- *"--resume analysis123"*) echo '{"type":"result","session_id":"analysis123","structured_output":{"intent":"clear","outcome":"Thêm nút đăng xuất","business_rules":[{"basis":"explicit","rule":"Thêm nút đăng xuất"}],"current":"","background":"","ready":true,"report":"Đã đủ","tester_summary":"Đã rõ","questions":[]}}';;
+ *"--resume analysis123"*) echo '{"type":"result","session_id":"analysis123","structured_output":{"intent":"clear","outcome":"Thêm nút đăng xuất","business_rules":[{"basis":"explicit","rule":"Thêm nút đăng xuất"},{"basis":"source","rule":"Đã có nút đăng xuất","path":"account.txt","excerpt":"Nút đăng xuất hiển thị trong tài khoản"}],"current":"","background":"","ready":true,"already_implemented":true,"report":"Đã đủ","tester_summary":"Đã rõ","questions":[]}}';;
  *) echo '{"type":"result","session_id":"analysis123","structured_output":{"ready":false,"report":"Cần chọn","tester_summary":"Cần chọn","questions":["Bạn muốn xóa tài khoản hay chỉ đăng xuất?"]}}';;
 esac
 "#,
@@ -284,8 +295,10 @@ esac
         title: "Thêm nút đăng xuất".into(),
         ..Default::default()
     };
+    assert_eq!(j.analysis_button_label(), "Phân tích");
     j.analyze(&p)?;
     assert_eq!(j.phase, Phase::Ready);
+    assert_eq!(j.analysis_button_label(), "Phân tích lại");
     p.ai = true;
     let db = rusqlite::Connection::open_in_memory()?;
     db.execute_batch("CREATE TABLE state(id INTEGER PRIMARY KEY,body TEXT NOT NULL);")?;
@@ -316,8 +329,14 @@ esac
     }
     assert!(chat.contents().contains("CHAT"));
     drop(chat);
-    j.analyze(&p)?;
+    let action = crate::engine::Action::ScanRun(j.id.clone(), j.revision, Default::default());
+    d.jobs.push(j);
+    crate::engine::handle(&db, &mut d, action, &mut |_| {})?;
+    let mut j = crate::engine::load(&db)?.jobs.remove(0);
     assert_eq!(j.phase, Phase::Ready);
+    assert!(j.already_implemented());
+    assert!(j.report.contains("account.txt:1"));
+    assert!(j.report.contains("Không cần sửa mã"));
     assert!(!j.tester_brief.contains('?'));
     assert!(j.session.is_empty() && j.start == 0);
     j.id = "another".into();
@@ -332,7 +351,7 @@ fn analysis_intent_gate() -> Result<()> {
     let mut data = json!({"ready":true,"intent":"missing","current":"Đang tính phí 30k",
         "background":"Cửa hàng khác thu 20k","outcome":"","report":"Chưa rõ mức phí.",
         "questions":["Bạn muốn áp dụng mức phí nào?"]});
-    let (ready, report, brief) = interpret(&data)?;
+    let (ready, report, brief, _) = interpret(&data)?;
     assert!(!ready && report.contains("Thông tin tham khảo") && brief.contains("mức phí nào?"));
     data["questions"] = json!([]);
     data["intent"] = json!("clear");
@@ -342,7 +361,7 @@ fn analysis_intent_gate() -> Result<()> {
     data["business_rules"] = json!([{"basis":"explicit","rule":"Miễn phí với đơn trên 500k"}]);
     assert!(interpret(&data)?.0);
     data["intent"] = json!("conflicting");
-    let (ready, _, brief) = interpret(&data)?;
+    let (ready, _, brief, _) = interpret(&data)?;
     assert!(!ready && brief.contains('?'));
     data["intent"] = json!("clear");
     data["questions"] = json!(["Đơn 500k có được miễn phí không?"]);
@@ -359,12 +378,17 @@ fn analysis_business_rules_gate() -> Result<()> {
         "outcome":"ASM check out hộ","questions":[],
         "business_rules":[{"basis":"explicit","rule":"ASM check out hộ"},
         {"basis":"unresolved","question":"ASM được thao tác với những NVBH nào?"}]});
-    let (ready, _, brief) = interpret(&data, &repo)?;
+    let (ready, _, brief, _) = interpret(&data, &repo)?;
     assert!(!ready && brief.contains("NVBH"));
     data["business_rules"][1] = json!({"basis":"source","rule":"Chỉ nhân viên phụ trách",
         "path":"Checkout.kt","excerpt":"manages(employee)"});
-    let (ready, body, _) = interpret(&data, &repo)?;
+    let (ready, body, _, _) = interpret(&data, &repo)?;
     assert!(ready && body.contains("Checkout.kt:2"));
+    data["already_implemented"] = json!(true);
+    assert!(interpret(&data, &repo)?.3);
+    let source = data["business_rules"].as_array_mut().unwrap().pop().unwrap();
+    assert!(interpret(&data, &repo).is_err());
+    data["business_rules"].as_array_mut().unwrap().push(source);
     for file in ["../Checkout.kt", "missing.kt", ".env"] {
         data["business_rules"][1]["path"] = json!(file);
         assert!(!interpret(&data, &repo)?.0);

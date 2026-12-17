@@ -150,6 +150,8 @@ pub struct Job {
     pub analysis_session: String,
     pub analysis_scope: String,
     pub business_rules_checked: bool,
+    pub analysis_completed: bool,
+    pub analysis_already_implemented: bool,
     pub digest: String,
     pub inactive: bool,
     pub clickup_listed: Option<bool>,
@@ -172,6 +174,7 @@ pub struct Job {
     pub name: String,
     pub desc: String,
     pub remote: String,
+    pub remote_color: String,
     pub note: String,
     pub report: String,
     pub tester_brief: String,
@@ -190,6 +193,18 @@ pub struct Job {
     pub pending: String,
 }
 impl Job {
+    pub fn already_implemented(&self) -> bool {
+        self.phase == Ready && self.analysis_already_implemented
+    }
+
+    pub fn analysis_button_label(&self) -> &'static str {
+        if self.analysis_completed || !self.report.trim().is_empty() || !self.analysis_session.is_empty() {
+            "Phân tích lại"
+        } else {
+            "Phân tích"
+        }
+    }
+
     pub fn listed_on_clickup(&self) -> bool {
         self.clickup_listed
             .unwrap_or(!self.inactive && !matches!(self.phase, Done | Close))
@@ -197,6 +212,9 @@ impl Job {
 
     pub fn step(&mut self, p: Phase) {
         self.phase = p;
+        if p != Ready {
+            self.analysis_already_implemented = false;
+        }
         self.log.push(format!(
             "{} · {}",
             chrono::Local::now().format("%d/%m %H:%M:%S"),
@@ -220,6 +238,7 @@ impl Job {
     }
     fn finish_analysis(&mut self, ready: bool) {
         self.step(if ready { Ready } else { Info });
+        self.analysis_completed = true;
         self.analysis_revision = Some(self.revision);
     }
 
@@ -259,14 +278,16 @@ impl Job {
             self.analysis_scope.clear();
         }
         self.tester_brief.clear();
+        self.analysis_already_implemented = false;
         if p.ai {
-            let (ready, report, brief) =
+            let (ready, report, brief, already_implemented) =
                 crate::analysis::inspect(self, p, &context, &mut live, blocks)?;
             self.report = report;
             self.tester_brief = brief;
             self.business_rules_checked = ready;
             crate::evidence::delivered(self);
             self.finish_analysis(ready);
+            self.analysis_already_implemented = already_implemented;
             self.log.push(format!("Phân tích với Claude • {}", live.elapsed()));
             return Ok(());
         }

@@ -122,7 +122,9 @@ fn preview() {
             id: format!("THS-10{i}"),
             list: "32456".into(),
             name: "Ứng dụng bán hàng".into(),
-            remote: "Open".into(),
+            remote: ["Testing", "", "In Progress", "Waiting for QA approval"][i].into(),
+            remote_color: ["#ae7cf9", "", "#4194f6", "#f9a80d"][i].into(),
+            created_at: (i != 1).then(|| a.data.synced.saturating_sub((i as u64 + 1) * 86_400_000)),
             title: title.to_string(),
             phase: *phase,
             desc: "Tổng tiền cần phản ánh mã giảm giá khi thay đổi số lượng trong giỏ hàng.".into(),
@@ -143,7 +145,12 @@ fn preview() {
     a.data.jobs[0].phase = Info;
     refresh_preview(&mut a);
     render(&a, "tasks", 1160, 790);
+    a.size = iced::Size::new(1440., 900.);
     render(&a, "tasks-wide", 1440, 900);
+    a.dark = true;
+    render(&a, "tasks-dark", 1440, 900);
+    a.dark = false;
+    a.size = iced::Size::new(840., 600.);
     render(&a, "narrow", 840, 600);
     let original = a.data.jobs[0].clone();
     a.data.jobs[0].title =
@@ -154,7 +161,7 @@ fn preview() {
     update(&mut a, Msg::TaskScope("32456".into()));
     render(&a, "claude-retry", 840, 600);
     assert!(matches!(
-        click_test_view(&a, 400., 514.).as_slice(),
+        click_test_view(&a, 751., 526.).as_slice(),
         [Msg::Go(Action::ScanChat(id))] if id == &a.selected
     ));
     a.data.jobs[0] = original;
@@ -172,27 +179,37 @@ fn preview() {
     refresh_preview(&mut a);
     render(&a, "analysis-chat", 840, 600);
     for (x, tab) in [
-        (355., TaskTab::Overview),
-        (460., TaskTab::Analysis),
-        (555., TaskTab::Notes),
-        (655., TaskTab::ClickUp),
-        (750., TaskTab::History),
+        (308., TaskTab::Overview),
+        (400., TaskTab::Analysis),
+        (480., TaskTab::Notes),
+        (554., TaskTab::ClickUp),
+        (632., TaskTab::History),
     ] {
-        let result = click_test_view(&a, x, 192.);
+        let result = click_test_view(&a, x, 194.);
         assert!(
             matches!(result.as_slice(),[Msg::TaskTab(actual)] if *actual==tab),
             "{tab:?} {result:?}"
         );
     }
+    a.size = iced::Size::new(1160., 790.);
+    render(&a, "tester-actions", 1160, 790);
+    assert!(matches!(
+        click_test_content(view(&a), a.size, 1070., 510.).as_slice(),
+        [Msg::Confirm(id)] if id == "ask-tester"
+    ));
+    a.size = iced::Size::new(840., 600.);
     assert!(
-        matches!(click_test_view(&a,770.,401.).as_slice(),[Msg::Confirm(id)] if id=="ask-tester")
-    );
-    assert!(
-        matches!(click_test_view(&a,750.,247.).as_slice(),[Msg::OpenTerm(id)] if id==&a.selected)
+        matches!(click_test_view(&a,750.,280.).as_slice(),[Msg::OpenTerm(id)] if id==&a.selected)
     );
     update(&mut a, Msg::TaskTab(TaskTab::ClickUp));
-    a.data.jobs[0].created_at = Some(a.data.synced.saturating_sub(86_400_000));
     render(&a, "clickup", 840, 600);
+    update(&mut a, Msg::TaskTab(TaskTab::Notes));
+    render(&a, "notes-clean", 840, 600);
+    for (x, expected) in [(595., false), (735., true)] {
+        let messages = click_test_view(&a, x, 525.);
+        assert!(matches!(messages.as_slice(), [Msg::Go(Action::Note(id, _, _, reanalyze))]
+            if id == &a.selected && *reanalyze == expected), "{expected}: {messages:?}");
+    }
     update(&mut a, Msg::TaskTab(TaskTab::Overview));
     a.data.jobs[0].tester_brief = prior;
     refresh_preview(&mut a);
@@ -308,7 +325,7 @@ fn export_bot() {
             mouse::Cursor::Unavailable
         };
         let mut pix = raster_with_cursor(
-            container(bot::avatar(i as f32 / 20., true, false, CYAN, 217.))
+            container(bot::avatar(i as f32 / 20., true, false, cyan(), 217.))
                 .center(Fill)
                 .style(|_| container::Style {
                     background: Some(iced::color!(0xe1f6ff).into()),
@@ -347,7 +364,7 @@ fn export_bot() {
 #[test]
 fn motion_and_pause() {
     let mut app = empty(mpsc::channel().0, mpsc::channel().1);
-    let frame = |t| raster(bot::avatar(t, true, true, CYAN, 96.), 158, 96, 1.);
+    let frame = |t| raster(bot::avatar(t, true, true, cyan(), 96.), 158, 96, 1.);
     assert_ne!(frame(0.).data(), frame(1.).data());
     update(&mut app, Msg::Motion);
     let stopped = app.t;
@@ -883,7 +900,7 @@ fn export_windows_pet() {
     let mut gif = gif::Encoder::new(file, 306, 188, &[]).unwrap();
     gif.set_repeat(gif::Repeat::Infinite).unwrap();
     for i in 0..100 {
-        let pet = container(bot::floating(i as f32 / 25., true, false, CYAN))
+        let pet = container(bot::floating(i as f32 / 25., true, false, cyan()))
             .center(Fill)
             .style(|_| container::Style {
                 background: Some(iced::color!(0xeaf7ff).into()),
@@ -953,8 +970,9 @@ fn account_without_runner() {
     assert!(!a.pass.is_empty());
     a.busy = false;
     a.status.clear();
+    a.size = iced::Size::new(840., 620.);
     render(&a, "account-save", 840, 620);
-    assert!(matches!(click_test_content(view(&a), iced::Size::new(840., 620.), 340., 548.).as_slice(), [Msg::Account]));
+    assert!(matches!(click_test_content(view(&a), a.size, 726., 544.).as_slice(), [Msg::Account]));
     update(&mut a, Msg::Account);
     assert!(a.pass.is_empty());
     assert!(matches!(commands.try_recv(), Ok(Action::Account(id, role, user, _))
@@ -996,6 +1014,22 @@ fn analysis_notifications_and_quick_run() {
     assert!(commands.try_recv().is_err());
     let ready = a.pet.alerts[0].key;
     let info = a.pet.alerts[1].key;
+    let existing = Job {
+        id: "C".into(), title: "Quy tắc phí đã có".into(), phase: Ready, list: "123".into(),
+        analysis_revision: Some(1), revision: 1, analysis_already_implemented: true,
+        ..Default::default()
+    };
+    let mut with_existing = data.clone();
+    with_existing.jobs.push(existing);
+    let mut existing_app = empty(mpsc::channel().0, mpsc::channel().1);
+    existing_app.data = with_existing.clone();
+    assert_eq!(existing_app.pet.analysis_results(&data, &with_existing, false), 1);
+    let alert = &existing_app.pet.alerts[0];
+    assert!(alert.message().contains("Không cần sửa mã"));
+    assert!(pet::quick_action(&existing_app, alert).is_none());
+    existing_app.pet.announce(1);
+    raster(pet::compact(&existing_app), 496, 384, 2.)
+        .save_png("target/ui/pet-already-implemented.png").unwrap();
     assert!(a.pet.alerts[1].message().contains("miễn phí giao hàng?"));
     worker.send((data.clone(), "Đã đồng bộ".into(), false)).unwrap();
     poll_background(&mut a);
@@ -1007,10 +1041,13 @@ fn analysis_notifications_and_quick_run() {
     render(&a, "analysis-ready", 1160, 790);
     raster(pet::compact(&a), 496, 384, 2.).save_png("target/ui/pet-ready.png").unwrap();
     a.pet.expanded = true;
-    assert!(matches!(click_test_content(view(&a), iced::Size::new(980., 690.), 862., 246.).as_slice(),
-        [Msg::QuickRun(k)] if *k == ready));
+    a.motion = false;
+    a.size = iced::Size::new(980., 690.);
     render(&a, "analysis-inbox", 980, 690);
+    assert!(matches!(click_test_content(view(&a), a.size, 892., 214.).as_slice(),
+        [Msg::QuickRun(k)] if *k == ready));
     a.pet.expanded = false;
+    a.size = iced::Size::new(1160., 790.);
     a.pet.expire_bubble(Instant::now() + Duration::from_secs(13));
     render(&a, "analysis-info", 1160, 790);
     raster(pet::compact(&a), 496, 384, 2.).save_png("target/ui/pet-info.png").unwrap();

@@ -760,7 +760,7 @@ pub fn handle(
                 })
                 .context("Task đã thay đổi")?;
             handle(c, d, Action::ScanChat(key.clone()), publish)?;
-            if d.jobs[index].phase == Ready {
+            if d.jobs[index].phase == Ready && !d.jobs[index].already_implemented() {
                 publish(d);
                 return handle(
                     c,
@@ -813,6 +813,7 @@ pub fn handle(
             j.error.clear();
             match j.phase {
                 Ready => {
+                    ensure!(!j.already_implemented(), "Mã nguồn hiện tại đã đáp ứng yêu cầu");
                     let mut p = d.projects.iter().find(|p| p.id == j.list).unwrap().clone();
                     p.branch = branch(&p.repo)?;
                     if p.agent.is_empty() {

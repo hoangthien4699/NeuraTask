@@ -6,7 +6,7 @@ const BUBBLE_DURATION: Duration = Duration::from_secs(6);
 pub enum Change {
     New,
     AssignedAgain,
-    Analyzed { revision: u64, question: Option<String> },
+    Analyzed { revision: u64, question: Option<String>, already_implemented: bool },
     Status(String),
     Details,
     Reply,
@@ -36,6 +36,7 @@ impl Alert {
 
     pub fn message(&self) -> String {
         match &self.change {
+            Change::Analyzed { already_implemented: true, .. } => "Đã đúng theo yêu cầu · Không cần sửa mã".into(),
             Change::Analyzed { question: None, .. } => "Đã phân tích xong · Sẵn sàng thực thi".into(),
             Change::Analyzed { question: Some(q), .. } => format!("Đã phân tích xong · Cần bổ sung · {q}"),
             Change::New => "Task mới được giao".into(),
@@ -193,9 +194,10 @@ impl Pet {
         let previous: HashMap<_, _> = old.jobs.iter().map(|j| (&j.id, j.analysis_revision)).collect();
         let current: HashMap<_, _> = new.jobs.iter().map(|j| (&j.id, j)).collect();
         self.alerts.retain(|alert| match &alert.change {
-            Change::Analyzed { revision, question } => current.get(&alert.id).is_some_and(|j| {
+            Change::Analyzed { revision, question, already_implemented } => current.get(&alert.id).is_some_and(|j| {
                 j.revision == *revision && j.start == 0 && j.listed_on_clickup()
                     && !j.inactive && j.error.is_empty()
+                    && j.already_implemented() == *already_implemented
                     && j.phase == if question.is_some() { Info } else { Ready }
             }),
             _ => true,
@@ -224,7 +226,7 @@ impl Pet {
             });
             results.push(Alert::new(
                 j.id.clone(),
-                Change::Analyzed { revision: j.revision, question },
+                Change::Analyzed { revision: j.revision, question, already_implemented: j.already_implemented() },
                 j.title.clone(),
                 group_title(j, new),
             ));
@@ -318,15 +320,23 @@ pub fn start() -> (App, Task<Msg>) {
     let (id, opened) = window::open(window::Settings {
         #[cfg(windows)]
         icon: Some(app_icon()),
+        transparent: cfg!(target_os = "macos"),
         size: iced::Size::new(1160., 790.),
         min_size: Some(iced::Size::new(840., 600.)),
         ..Default::default()
     });
     a.pet.main = Some(id);
-    let opened = opened.map(move |_| if open_pet { Msg::Shrink } else { Msg::Tick });
+    #[cfg(target_os = "macos")]
+    let opened = {
+        let dark = a.dark;
+        opened.then(move |_| native_terminal::install_glass(id, open_pet, dark))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let opened = opened.map(move |_| Msg::GlassBackdrop(false, open_pet));
     (a, Task::batch([opened, init_task]))
 }
 pub fn draw(a: &App, id: window::Id) -> Element<'_, Msg> {
+    style::use_dark_mode(a.dark);
     if a.pet.floating == Some(id) {
         return compact(a);
     }
@@ -393,9 +403,9 @@ pub fn notice(alert: &Alert, compact: bool) -> Element<'_, Msg> {
         alert.title.clone()
     };
     let color = if alert.change == Change::New {
-        CYAN
+        cyan()
     } else {
-        STEEL
+        steel()
     };
     button(
         column![
@@ -405,7 +415,7 @@ pub fn notice(alert: &Alert, compact: bool) -> Element<'_, Msg> {
                 .font(BOLD),
             text(title)
                 .size(if compact { 13 } else { 15 })
-                .color(FG)
+                .color(fg())
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         ]
         .spacing(4),
@@ -417,14 +427,14 @@ pub fn notice(alert: &Alert, compact: bool) -> Element<'_, Msg> {
     .into()
 }
 pub fn quick_action(a: &App, alert: &Alert) -> Option<Action> {
-    let Change::Analyzed { revision, question: None } = &alert.change else { return None };
+    let Change::Analyzed { revision, question: None, already_implemented: false } = &alert.change else { return None };
     if a.busy || a.benchmark || a.terminal.is_some() || a.editing_agents.is_some()
         || a.parked.iter().any(|t| !t.ended && t.id == alert.id)
     {
         return None;
     }
     let j = a.data.jobs.iter().find(|j| j.id == alert.id)?;
-    if j.phase != Ready || j.revision != *revision || j.analysis_revision != Some(*revision)
+    if j.phase != Ready || j.already_implemented() || j.revision != *revision || j.analysis_revision != Some(*revision)
         || j.start != 0 || j.inactive || !j.listed_on_clickup() || !j.pending.is_empty()
         || !j.error.is_empty() || !a.data.projects.iter().any(|p| p.id == j.list)
         || a.notes.get(&j.id).is_some_and(|note| note.text().trim() != j.note.trim())
@@ -436,9 +446,9 @@ pub fn quick_action(a: &App, alert: &Alert) -> Option<Action> {
 }
 
 pub fn result_card(a: &App, alert: &Alert, small: bool, dismiss: bool) -> Element<'static, Msg> {
-    let Change::Analyzed { question, .. } = &alert.change else { unreachable!() };
-    let ready = question.is_none();
-    let accent = if ready { style::accent(Done) } else { style::AMBER };
+    let Change::Analyzed { question, already_implemented, .. } = &alert.change else { unreachable!() };
+    let ready = question.is_none() && !already_implemented;
+    let accent = if question.is_none() { style::accent(Done) } else { style::amber() };
     let open = Msg::PetRead(alert.id.clone(), Some(alert.key));
     let mut header = row![
         text(if small { format!("Đã phân tích · {}", excerpt(&alert.id, 12)) } else { format!("Đã phân tích xong · {}", excerpt(&alert.id, 16)) })
@@ -448,12 +458,12 @@ pub fn result_card(a: &App, alert: &Alert, small: bool, dismiss: bool) -> Elemen
         header = header.push(button(text("×").size(16)).padding([0, 6])
             .style(style::ghost).on_press(Msg::DismissPetNotice(alert.key)));
     } else {
-        header = header.push(text(excerpt(&alert.project, 45)).size(13).color(SUB));
+        header = header.push(text(excerpt(&alert.project, 45)).size(13).color(sub()));
     }
     let name = if small { excerpt(&alert.title, 22) } else { alert.title.clone() };
     let mut card = column![
         header,
-        button(text(name).font(BOLD).size(if small { 13 } else { 16 }).color(FG)
+        button(text(name).font(BOLD).size(if small { 13 } else { 16 }).color(fg())
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
             .width(Fill).padding(0).style(button::text).on_press(open.clone()),
     ].spacing(if small { 2 } else { 7 });
@@ -464,10 +474,14 @@ pub fn result_card(a: &App, alert: &Alert, small: bool, dismiss: bool) -> Elemen
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
             .width(Fill).padding(0).style(button::text).on_press(open.clone()));
     }
+    if *already_implemented {
+        card = card.push(text("Đã đúng theo yêu cầu. Không cần sửa mã.").size(if small { 12 } else { 14 }).color(accent));
+    }
     let mut actions = row![].spacing(8).align_y(iced::Center);
-    if !small {
-        actions = actions.push(button(if ready { "Xem task" } else { "Mở task để bổ sung" })
-            .style(style::ghost).padding([6, 10]).on_press(open));
+    if !small || question.is_some() {
+        actions = actions.push(button(text(if question.is_none() { "Xem task" } else { "Mở task để bổ sung" })
+            .size(if small { 11 } else { 14 }))
+            .style(style::ghost).padding(if small { [3, 7] } else { [6, 10] }).on_press(open));
     }
     if ready {
         actions = actions.push(horizontal_space()).push(
@@ -480,18 +494,21 @@ pub fn result_card(a: &App, alert: &Alert, small: bool, dismiss: bool) -> Elemen
             card = card.push(text("Sẵn sàng thực thi").size(14).color(accent));
         }
     }
-    if !small || ready {
+    if !small || ready || question.is_some() {
         card = card.push(actions);
     }
     container(card).padding(if small { 7 } else { 14 }).width(Fill).style(style::panel).into()
 }
 
 pub fn compact(a: &App) -> Element<'_, Msg> {
+    let asking = a.pet.visible_bubble().is_some_and(|alert|
+        matches!(alert.change, Change::Analyzed { question: Some(_), .. }));
     let pet = mouse_area(bot::floating(
         a.t,
         a.motion,
         a.busy,
-        if a.failure { ROSE } else { CYAN },
+        if a.failure { rose() } else { cyan() },
+        if asking { 77. } else { 94. },
     ));
     #[cfg(windows)]
     let pet = pet.on_press(Msg::PetPress(true)).interaction(iced::mouse::Interaction::Grab);
@@ -525,7 +542,7 @@ pub fn compact(a: &App) -> Element<'_, Msg> {
             text(if a.failure { "!" } else { "•••" })
                 .size(15)
                 .font(BOLD)
-                .color(if a.failure { ROSE } else { CYAN }),
+                .color(if a.failure { rose() } else { cyan() }),
         )
         .style(style::panel)
         .padding([6, 9]),
@@ -535,7 +552,7 @@ pub fn compact(a: &App) -> Element<'_, Msg> {
     #[cfg(not(any(windows, target_os = "macos")))]
     let handle = handle.on_press(Msg::DragPet);
     let handle = handle.interaction(iced::mouse::Interaction::Grab);
-    let badge = button(text(a.pet.alerts.len()).size(15).font(BOLD).color(CYAN))
+    let badge = button(text(a.pet.alerts.len()).size(15).font(BOLD).color(cyan()))
         .style(style::ghost)
         .padding([6, 9])
         .on_press(Msg::PetInbox);

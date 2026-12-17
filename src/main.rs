@@ -6,7 +6,7 @@ mod claude;
 mod clickup_watch;
 mod pet;
 mod style;
-use style::{BOLD, CYAN, FG, ROSE, STEEL, SUB};
+use style::{BOLD, cyan, fg, rose, steel, sub};
 mod agents;
 mod analysis;
 #[cfg(any(windows, target_os = "macos"))]
@@ -41,10 +41,13 @@ fn main() -> iced::Result {
         .font(style::FONTS[1])
         .font(style::FONTS[2])
         .default_font(style::BODY)
-        .theme(|_, _| style::theme())
-        .style(|_, _| iced::daemon::Appearance {
-            background_color: iced::Color::TRANSPARENT,
-            text_color: FG,
+        .theme(|app, _| {
+            style::use_dark_mode(app.dark);
+            style::theme()
+        })
+        .style(|app, _| {
+            style::use_dark_mode(app.dark);
+            iced::daemon::Appearance { background_color: iced::Color::TRANSPARENT, text_color: fg() }
         })
         .subscription(|a| {
             Subscription::batch([tick(a), iced::window::close_events().map(Msg::Closed)])
@@ -168,6 +171,12 @@ fn tick(a: &App) -> Subscription<Msg> {
     ])
 }
 fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
+    #[cfg(target_os = "macos")]
+    if a.terminal.is_some() && matches!(msg, Msg::Tick) {
+        if let Some(slot) = native_terminal::take_zoom_request() {
+            return dispatch(a, Msg::Grid(slot));
+        }
+    }
     #[cfg(all(windows, debug_assertions))]
     if matches!(msg, Msg::Tick) && native_terminal::checking() {
         assert!(a.epoch.elapsed().as_secs() < 30, "WebView2 timeout: {}", a.status);
@@ -211,6 +220,7 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
                 return dispatch(a, Msg::PetRead(id.to_owned(), key));
             }
             a.pet.expanded = true;
+            a.drawer_opened = Instant::now();
             return focus_task_window(a);
         }
     }
@@ -261,7 +271,23 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
         }
     }
     match &msg {
-        Msg::Shrink => return pet::shrink(a),
+        #[cfg(target_os = "macos")]
+        Msg::ToggleAppearance => {
+            update(a, Msg::ToggleAppearance);
+            return a.pet.main.map_or_else(iced::Task::none, |id|
+                native_terminal::set_window_appearance(id, a.dark));
+        }
+        Msg::GlassBackdrop(installed, open_pet) => {
+            a.native_glass = *installed;
+            return if *open_pet { pet::shrink(a) } else { iced::Task::done(Msg::Tick) };
+        }
+        Msg::Shrink => {
+            if a.terminal.is_some() {
+                update(a, Msg::TermList);
+            }
+            return pet::shrink(a);
+        }
+
         Msg::Restore => return pet::restore(a),
         #[cfg(windows)]
         Msg::PetPress(body) => {
@@ -301,6 +327,9 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
             return focus;
         }
         Msg::PetRead(id, key) => {
+            if a.terminal.is_some() {
+                update(a, Msg::TermList);
+            }
             if let Some(key) = key {
                 a.pet.read_alert(id, *key);
             }
@@ -338,6 +367,10 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
         a.status = "Đã sao chép mẫu. Dán vào mô tả task trên ClickUp.".into();
         a.failure = false;
         return iced::clipboard::write(include_str!("../docs/mau-task-clickup.md").to_owned());
+    }
+    if let Msg::CopyReference(reference) = msg {
+        a.status = "Đã sao chép vào clipboard".into();
+        return iced::clipboard::write(reference);
     }
     if let Msg::CopyCliCommand(command) = msg {
         return iced::clipboard::write(command.to_owned());
@@ -390,16 +423,9 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
     {
         let term = a.terminal.as_ref().unwrap();
         if !term.mounted {
-            let caption = if let Some(j) = a.data.jobs.iter().find(|j| j.id == term.id) {
-                format!(
-                    "{}   /   {}   ·   {}",
-                    excerpt(&group_title(j, &a.data), 26),
-                    term.id,
-                    term.title
-                )
-            } else {
-                term.title.clone()
-            };
+            let context = if term.id.is_empty() { &term.title } else { &term.id };
+            let caption = if term.branch.is_empty() { context.clone() }
+                else { format!("{context} · {}", term.branch) };
             let mount = native_terminal::mount(term.slot, caption);
             return pet::restore(a).chain(mount);
         }
@@ -507,6 +533,9 @@ struct App {
     setup: bool,
     connecting: bool,
     motion: bool,
+    dark: bool,
+    native_glass: bool,
+    drawer_opened: Instant,
     t: f32,
     epoch: Instant,
     last_frame: Instant,
@@ -679,10 +708,19 @@ fn init() -> (App, iced::Task<Msg>) {
     let mut app = empty(tx, rx);
     app.watch = Some(clickup_watch::Watch::start());
     app.events = progress;
-    app.motion = std::fs::read_to_string(home().join("motion"))
-        .as_deref()
-        .ok()
-        != Some("off");
+    app.dark = match std::fs::read_to_string(home().join("appearance")).as_deref() {
+        Ok("dark") => true,
+        Ok("light") => false,
+        _ => {
+            #[cfg(target_os = "macos")]
+            { native_terminal::system_dark() }
+            #[cfg(not(target_os = "macos"))]
+            { false }
+        }
+    };
+    app.motion = std::fs::read_to_string(home().join("motion")).as_deref().ok() != Some("off");
+    #[cfg(target_os = "macos")]
+    { app.motion &= !native_terminal::reduce_motion(); }
     (app, iced::Task::none())
 }
 fn empty(tx: mpsc::Sender<Action>, rx: mpsc::Receiver<(Data, String, bool)>) -> App {
@@ -707,6 +745,9 @@ fn empty(tx: mpsc::Sender<Action>, rx: mpsc::Receiver<(Data, String, bool)>) -> 
         setup: false,
         connecting: false,
         motion: true,
+        dark: false,
+        native_glass: false,
+        drawer_opened: Instant::now(),
         t: 0.,
         epoch: Instant::now(),
         last_frame: Instant::now(),
@@ -772,6 +813,7 @@ enum Msg {
     Watch(Option<String>),
     AnalyzeChat(String),
     CopyCliCommand(&'static str),
+    CopyReference(String),
     CopyTemplate,
     TermList,
     Grid(Option<usize>),
@@ -801,6 +843,8 @@ enum Msg {
     CopyBrief,
     IgnoreLink,
     Motion,
+    ToggleAppearance,
+    GlassBackdrop(bool, bool),
     Setup,
     Focus(iced::window::Id, bool),
     Tab(bool),
@@ -860,7 +904,7 @@ fn can_connect(a: &App) -> bool {
 }
 fn credentials(a: &App) -> Element<'_, Msg> {
     let mut form = column![
-        text("Token cá nhân").size(14).color(SUB),
+        text("Token cá nhân").size(14).color(sub()),
         text_input(
             if a.data.team.is_empty() {
                 "Nhập token API ClickUp"
@@ -896,7 +940,7 @@ fn credentials(a: &App) -> Element<'_, Msg> {
                 }
             ))
             .size(14)
-            .color(CYAN),
+            .color(cyan()),
         );
     }
     form.into()
@@ -957,6 +1001,8 @@ fn update(a: &mut App, m: Msg) {
             return;
         }
         if let Msg::Grid(slot) = &m {
+            a.pet.expanded = false;
+            native_terminal::reserve_drawer(0.);
             if let Some(t) = a.terminal.take() {
                 a.parked.push(t)
             }
@@ -973,8 +1019,10 @@ fn update(a: &mut App, m: Msg) {
             }
             return;
         }
-        if matches!(m, Msg::TermList | Msg::Standalone) && a.terminal.is_some() {
+        if matches!(m, Msg::TermList | Msg::Standalone | Msg::Page(_) | Msg::Agents) && a.terminal.is_some() {
             let t = a.terminal.take().unwrap();
+            #[cfg(any(windows, target_os = "macos"))]
+            native_terminal::reserve_drawer(0.);
             native_terminal::layout(-2, t.slot);
             a.parked.push(t);
             a.last_frame = Instant::now();
@@ -1094,6 +1142,7 @@ fn update(a: &mut App, m: Msg) {
         #[cfg(not(target_os = "macos"))]
         Msg::DragPet => (),
         Msg::Shrink
+        | Msg::GlassBackdrop(..)
         | Msg::Restore
         | Msg::PetOpened(_)
         | Msg::Closed(_)
@@ -1102,6 +1151,9 @@ fn update(a: &mut App, m: Msg) {
         | Msg::PetInbox => (),
         Msg::Inbox => {
             a.pet.expanded = !a.pet.expanded;
+            a.drawer_opened = Instant::now();
+            #[cfg(any(windows, target_os = "macos"))]
+            native_terminal::reserve_drawer(if a.pet.expanded && a.terminal.is_some() { 480. } else { 0. });
             if !a.pet.expanded {
                 a.pending_notice = None;
             }
@@ -1181,11 +1233,17 @@ fn update(a: &mut App, m: Msg) {
                 a.last_frame = Instant::now();
             }
         }
-        Msg::Tab(_) | Msg::CopyBrief | Msg::CopyTemplate | Msg::IgnoreLink => {}
+        Msg::Tab(_) | Msg::CopyBrief | Msg::CopyTemplate | Msg::CopyReference(_) | Msg::IgnoreLink => {}
         Msg::Session(id, open) => a.sessions.entry(id).or_default().toggle = Some(open),
         Msg::TaskTab(tab) => {
             a.tab = tab;
             a.confirm.clear();
+        }
+        Msg::ToggleAppearance => {
+            a.dark = !a.dark;
+            if !cfg!(test) && !a.benchmark {
+                let _ = std::fs::write(home().join("appearance"), if a.dark { "dark" } else { "light" });
+            }
         }
         Msg::Motion => {
             a.motion = !a.motion;
@@ -1207,6 +1265,7 @@ fn update(a: &mut App, m: Msg) {
             a.setup = true;
         }
         Msg::Agents => {
+            a.watching = None;
             a.pet.expanded = false;
             a.editing_agents = Some(a.data.agents.clone());
         }
@@ -1255,6 +1314,7 @@ fn update(a: &mut App, m: Msg) {
             }
         }
         Msg::Page(v) => {
+            a.watching = None;
             a.pending_notice = None;
             a.pet.expanded = false;
             a.editing_agents = None;
@@ -1503,17 +1563,41 @@ fn update(a: &mut App, m: Msg) {
         }
     }
 }
-fn date(ms: u64) -> String {
+fn local_date(ms: u64) -> Option<chrono::DateTime<chrono::Local>> {
     i64::try_from(ms)
         .ok()
         .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|date| {
-            date.with_timezone(&chrono::Local)
-                .format("%d/%m/%Y  %H:%M  %:z")
-                .to_string()
-        })
+        .map(|time| time.with_timezone(&chrono::Local))
+}
+fn date(ms: u64) -> String {
+    local_date(ms)
+        .map(|time| time.format("%d/%m/%Y  %H:%M  %:z").to_string())
         .unwrap_or_else(|| "Chưa có dữ liệu".into())
 }
+fn clickup_task_metadata(j: &Job) -> Element<'_, Msg> {
+    let status = j.remote.trim();
+    let color = style::clickup_status_color(status, &j.remote_color);
+    let status = if status.is_empty() { "Chưa có dữ liệu" } else { status };
+    let created = j.created_at.map_or_else(|| "Chưa có dữ liệu".into(), date);
+    row![
+        column![
+            text("Ngày tạo").size(12).color(sub()),
+            text(created).size(14).font(style::MEDIUM).color(fg())
+        ]
+        .spacing(4)
+        .width(FillPortion(1)),
+        column![
+            text("Trạng thái trên ClickUp").size(12).color(sub()),
+            style::badge(status, color)
+        ]
+        .spacing(4)
+        .width(FillPortion(1))
+    ]
+    .spacing(16)
+    .align_y(iced::Alignment::Start)
+    .into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LinkChoice {
     id: String,
@@ -1532,7 +1616,7 @@ impl LinkChoice {
         if self.linked {
             style::accent(Done)
         } else {
-            style::AMBER
+            style::amber()
         }
     }
 }
@@ -1764,10 +1848,10 @@ fn task_error_panel<'a>(
             .on_press(Msg::TaskTab(TaskTab::History)),
     );
     let mut explanation = column![
-        text(title).font(BOLD).size(16).color(ROSE),
+        text(title).font(BOLD).size(16).color(rose()),
         text(hint)
             .size(14)
-            .color(FG)
+            .color(fg())
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
     ]
     .spacing(5)
@@ -1775,14 +1859,14 @@ fn task_error_panel<'a>(
     if let Some(command) = command {
         explanation = explanation.push(
             container(text(command).font(iced::Font::MONOSPACE).size(13))
-                .style(style::tint(CYAN))
+                .style(style::tint(cyan()))
                 .padding([4, 8]),
         );
     }
     container(
         column![
             row![
-                bot::avatar(a.t, a.motion && a.focused, false, ROSE, 50.),
+                bot::avatar(a.t, a.motion && a.focused, false, rose(), 50.),
                 explanation
             ]
             .spacing(8)
@@ -1793,26 +1877,93 @@ fn task_error_panel<'a>(
     )
     .padding(12)
     .width(Fill)
-    .style(style::tint(ROSE))
+    .style(style::tint(rose()))
     .into()
 }
 
-fn view<'a>(a: &'a App) -> Element<'a, Msg> {
-    if let Some(term) = &a.terminal {
-        #[cfg(any(windows, target_os = "macos"))]
-        return native_terminal::view(a, term);
-        #[cfg(not(any(windows, target_os = "macos")))]
-        return term.view();
+fn toolbar(a: &App) -> Element<'_, Msg> {
+    let control = |label: String, selected, message| {
+        button(text(label).font(style::MEDIUM).size(13))
+            .style(style::glass_nav(selected))
+            .padding([6, 9])
+            .on_press_maybe(message)
+    };
+    let terminal = a.terminal.is_some();
+    let count = a.parked.len() + usize::from(terminal);
+    let nav = row![
+        control("Công việc".into(), !terminal && !a.links && a.editing_agents.is_none(), Some(Msg::Page(false))),
+        control("Dự án".into(), !terminal && a.links && a.editing_agents.is_none(), Some(Msg::Page(true))),
+        control("Agent".into(), !terminal && a.editing_agents.is_some(), a.editing_agents.is_none().then_some(Msg::Agents)),
+        control(if count == 0 { "Terminal".into() } else { format!("Terminal · {count}") }, terminal,
+            if terminal { None } else if count > 0 { Some(Msg::Grid(None)) } else { (!a.busy).then_some(Msg::Standalone) })
+    ].spacing(3).align_y(iced::Center);
+    let mut brand = row![
+        bot::avatar(a.t, cfg!(windows) && a.motion && a.focused, false, cyan(), 30.),
+        text("NeuraTask").font(BOLD).size(16).color(fg())
+    ].spacing(7).align_y(iced::Center);
+    let workspace = excerpt(&a.data.workspace_name, if a.size.width < 1010. { 13 } else { 24 });
+    if !workspace.is_empty() {
+        brand = brand.push(tooltip(
+            container(text(workspace).size(12).font(style::MEDIUM).color(sub()))
+                .padding([3, 8]).style(style::pill_group),
+            text(&a.data.workspace_name).size(12), tooltip::Position::Bottom
+        ).style(style::panel));
     }
+    container(row![
+        brand,
+        horizontal_space(),
+        container(nav).padding(4).style(style::pill_group),
+        horizontal_space(),
+        control(
+            if a.pet.alerts.is_empty() { "Thông báo".into() } else { format!("Thông báo · {}", a.pet.alerts.len()) },
+            a.pet.expanded, Some(Msg::Inbox)),
+        control("Pet nổi".into(), false, Some(Msg::Shrink)),
+        button(text(if a.busy { "Đang xử lý" } else { "Đồng bộ" }).font(BOLD).size(13))
+            .padding([7, 12]).style(style::main_button)
+            .on_press_maybe((!a.busy && !a.data.team.is_empty()).then_some(Msg::Go(Action::Sync(vec![]))))
+    ].spacing(5).align_y(iced::Center))
+    .padding([0, 14]).height(52).center_y(52).width(Fill).style(style::chrome).into()
+}
+
+struct DisclosureArrow {
+    expanded: bool,
+    color: iced::Color,
+}
+
+impl canvas::Program<Msg> for DisclosureArrow {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &iced::Renderer, _: &Theme,
+        bounds: iced::Rectangle, _: iced::mouse::Cursor) -> Vec<canvas::Geometry> {
+        use iced::Point;
+        let [tip, left, right] = if self.expanded {
+            [Point::new(6., 9.), Point::new(2., 4.), Point::new(10., 4.)]
+        } else {
+            [Point::new(9., 6.), Point::new(4., 2.), Point::new(4., 10.)]
+        };
+        let path = canvas::Path::new(|p| {
+            p.move_to(left);
+            p.line_to(tip);
+            p.line_to(right);
+            p.close();
+        });
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        frame.fill(&path, self.color);
+        vec![frame.into_geometry()]
+    }
+}
+
+fn view<'a>(a: &'a App) -> Element<'a, Msg> {
+    style::use_dark_mode(a.dark);
     #[cfg(windows)]
-    if native_terminal::standalone() {
+    if native_terminal::standalone() && a.terminal.is_none() {
         return container(column![
             text("Terminal độc lập").font(BOLD).size(24),
             text(a.status.clone()),
             button("Mở PowerShell").on_press(Msg::PowerShell)
         ].spacing(16)).center(Fill).into();
     }
-    if let Some(id) = &a.watching {
+    let watching: Option<Element<'a, Msg>> = if let Some(id) = &a.watching {
         let live = a.activity.as_ref().filter(|run| run.id == *id);
         let mut log = column![].spacing(12).width(Fill);
         if let Some(h) = a.sessions.get(id) {
@@ -1839,12 +1990,12 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             }
         }
         let pending = a.queued.as_ref() == Some(id);
-        return column![
+        Some(column![
             row![
                 text(format!("Claude CLI   /   {id}   ·   Phân tích trực tiếp"))
                     .size(19)
                     .font(BOLD)
-                    .color(STEEL)
+                    .color(steel())
                     .width(Fill),
                 button("Về task")
                     .style(style::ghost)
@@ -1869,7 +2020,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     "Đang xem đầu ra CLI. Có thể chat sau khi phân tích xong."
                 })
                 .width(Fill)
-                .color(SUB)
+                .color(sub())
                 .size(14),
                 button(if pending {
                     "Hủy chờ"
@@ -1883,96 +2034,21 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         ]
         .spacing(12)
         .padding(16)
-        .into();
-    }
-    let chrome_button = |label: String, selected, message| {
-        button(text(label).font(style::MEDIUM).size(14))
-            .style(style::header_button(selected))
-            .padding([8, 10])
-            .on_press_maybe(message)
-    };
-    let nav = |label: &str, projects| {
-        chrome_button(
-            label.to_owned(),
-            !a.pet.expanded && a.editing_agents.is_none() && a.links == projects,
-            Some(Msg::Page(projects)),
-        )
-    };
+        .into())
+    } else { None };
     let go = |s: &'static str, act| {
-        button(text(s).font(BOLD).size(15))
+        button(text(s).font(style::MEDIUM).size(13))
             .style(style::main_button)
-            .padding([10, 15])
+            .padding([8, 13])
             .on_press_maybe((!a.busy).then_some(Msg::Go(act)))
     };
-    let brand = row![
-        bot::avatar(a.t, cfg!(windows) && a.motion && a.focused, false, CYAN, 33.),
-        text("NeuraTask")
-            .font(BOLD)
-            .size(17)
-            .color(style::CHROME_TEXT)
-    ]
-    .align_y(iced::Center)
-    .spacing(7);
-    let sync = chrome_button(
-        if a.busy {
-            "Đang xử lý"
-        } else {
-            "Đồng bộ"
-        }
-        .into(),
-        true,
-        (!a.busy && !a.data.team.is_empty()).then_some(Msg::Go(Action::Sync(vec![]))),
-    );
-    let top = row![
-            brand,
-            Space::new(9, 1),
-            container(Space::new(1, 24))
-                .style(|_| container::Style::default()
-                    .background(style::CHROME_TEXT.scale_alpha(0.20))),
-            Space::new(3, 1),
-            nav("Công việc", false),
-            nav("Dự án", true),
-            horizontal_space(),
-            chrome_button(
-                "Agent".into(),
-                a.editing_agents.is_some(),
-            a.editing_agents.is_none().then_some(Msg::Agents)
-            ),
-            chrome_button(
-                if a.parked.is_empty() {
-                    "Terminal".into()
-                } else {
-                    format!("Terminal ({})", a.parked.len())
-                },
-                false,
-                if a.parked.is_empty() {
-                    (!a.busy).then_some(Msg::Standalone)
-                } else {
-                    Some(Msg::Grid(None))
-                },
-            ),
-            chrome_button(
-                if a.pet.alerts.is_empty() {
-                    "Thông báo".into()
-                } else {
-                    format!("Thông báo ({})", a.pet.alerts.len())
-                },
-                a.pet.expanded,
-                Some(Msg::Inbox),
-            ),
-            chrome_button("Pet nổi".into(), false, Some(Msg::Shrink)),
-            Space::new(3, 1),
-            sync,
-        ]
-    .align_y(iced::Center)
-    .spacing(3);
     let footer = row![
         container(Space::new(7, 7)).style(|_| container::Style {
             background: Some(
                 if a.failure {
-                    ROSE
+                    rose()
                 } else if a.busy {
-                    STEEL
+                    steel()
                 } else {
                     style::accent(Done)
                 }
@@ -1984,21 +2060,22 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             },
             ..Default::default()
         }),
-        text(if let Some(live) = &a.activity {
+        button(text(if let Some(live) = &a.activity {
             format!("{} · {} · {}", live.id, live.stage, live.elapsed())
         } else {
             a.status.clone()
-        })
-        .size(12)
-        .color(if a.failure { ROSE } else { SUB })
-        .width(Fill),
+        }).size(12).color(if a.failure { rose() } else { sub() }))
+            .padding(0).width(Fill).style(button::text)
+            .on_press_maybe(a.activity.as_ref().map(|live| Msg::PetRead(live.id.clone(), None))),
         text(if a.data.synced == 0 {
             "Chưa đồng bộ".into()
         } else {
             format!("Đồng bộ gần nhất · {}", date(a.data.synced))
         })
         .size(12)
-        .color(SUB),
+        .color(sub()),
+        button(text(if a.dark { "Sáng" } else { "Tối" }).size(12))
+            .style(style::ghost).padding([4, 8]).on_press(Msg::ToggleAppearance),
         button(
             text(if a.motion {
                 "Tắt chuyển động"
@@ -2013,9 +2090,8 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
     ]
     .align_y(iced::Center)
     .spacing(8);
-    let workspace = !a.pet.expanded
-        && a.editing_agents.is_none()
-        && (a.links || !a.data.team.is_empty() || !a.data.jobs.is_empty());
+    let workspace = a.terminal.is_some() || (a.editing_agents.is_none()
+        && (a.links || !a.data.team.is_empty() || !a.data.jobs.is_empty()));
     let layout = |body: Element<'a, Msg>| {
         let content = if workspace {
             body
@@ -2027,32 +2103,15 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 .into()
         };
         let page: Element<'a, Msg> = container(column![
-            container(top)
-                .padding([11, 18])
-                .width(Fill)
-                .style(style::header),
+            toolbar(a),
             content,
             container(Space::new(Fill, 1)).style(style::divider),
-            container(footer).padding([4, 18]).width(Fill)
+            container(footer).padding([3, 14]).height(33).center_y(33).width(Fill).style(style::chrome)
         ])
         .width(Fill)
         .height(Fill)
-        .style(|_| container::Style::default().background(style::BG).color(FG))
+        .style(move |theme| style::stage(theme, a.native_glass))
         .into();
-        if let Some(alert) = a.pet.visible_bubble().filter(|item| {
-            !a.pet.expanded && a.editing_agents.is_none() && !a.setup
-                && matches!(item.change, pet::Change::Analyzed { .. })
-        }) {
-            let card = opaque(container(pet::result_card(a, alert, false, true)).width(386));
-            stack![
-                page,
-                container(card).align_right(Fill).align_bottom(Fill)
-                    .padding(iced::Padding::new(16.).bottom(48.))
-            ].into()
-        } else {
-            page
-        }
-    };
     if a.pet.expanded {
         let mut items = column![row![
             text("Thông báo").size(25).font(BOLD),
@@ -2067,7 +2126,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         .spacing(10)]
         .spacing(12);
         if a.pet.alerts.is_empty() {
-            items = items.push(text("Chưa có cập nhật mới.").color(SUB));
+            items = items.push(text("Chưa có cập nhật mới.").color(sub()));
         }
         for alert in &a.pet.alerts {
             items = items.push(if matches!(alert.change, pet::Change::Analyzed { .. }) {
@@ -2080,16 +2139,49 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             items = items.push(
                 text("Đang chờ tải chi tiết task từ ClickUp…")
                     .size(14)
-                    .color(SUB),
+                    .color(sub()),
             );
         }
-        return layout(
-            container(scrollable(items).height(Fill))
-                .padding(20)
-                .width(Fill)
-                .style(style::panel)
-                .into(),
-        );
+            let width = a.size.width.min(480.);
+            let drawer = opaque(container(scrollable(items).height(Fill))
+                .padding(16).width(width).height(Fill).style(style::drawer));
+            let slide = if a.motion {
+                let progress = (a.drawer_opened.elapsed().as_secs_f32() / 0.22).clamp(0., 1.);
+                width * (1. - progress).powi(3)
+            } else { 0. };
+            return stack![page, container(drawer)
+                .height(Fill).align_right(Fill).clip(true)
+                .padding(iced::Padding::new(0.).top(52.).bottom(34.).right(-slide))].into();
+        }
+        if let Some(alert) = a.pet.visible_bubble().filter(|item| {
+            !a.pet.expanded && a.editing_agents.is_none() && !a.setup
+                && matches!(item.change, pet::Change::Analyzed { .. })
+        }) {
+            let card = opaque(container(pet::result_card(a, alert, false, true)).width(386));
+            stack![
+                page,
+                container(card).align_right(Fill).align_bottom(Fill)
+                    .padding(iced::Padding::new(16.).bottom(48.))
+            ].into()
+        } else {
+            page
+        }
+    };
+    if let Some(content) = watching {
+        return layout(content);
+    }
+    if let Some(term) = &a.terminal {
+        #[cfg(windows)]
+        if native_terminal::standalone() {
+            return native_terminal::view(a, term);
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        let content = column![native_terminal::view(a, term),
+            container(Space::new(Fill, Fill)).style(|_| container::Style::default().background(style::CHROME))
+        ].into();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let content = term.view();
+        return layout(content);
     }
     if let Some(settings) = &a.editing_agents {
         let mut rows = column![
@@ -2098,7 +2190,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     text("Agent theo giai đoạn").font(BOLD).size(23),
                     text("Claude CLI  ·  Cấu hình chung cho các dự án")
                         .size(14)
-                        .color(SUB)
+                        .color(sub())
                 ]
                 .spacing(4)
                 .width(Fill),
@@ -2108,6 +2200,12 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     .on_press(Msg::AgentPreset)
             ]
             .align_y(iced::Center),
+            container(row(agents::STAGES.iter().enumerate().map(|(i, stage)| {
+                let enabled = (i != agents::REVIEW || settings.review) && (i != agents::QA || settings.qa);
+                container(text(format!("{} · {stage}", i + 1)).size(12)
+                    .color(if enabled { cyan() } else { sub() }))
+                    .padding([6, 9]).style(style::pill_group).into()
+            }))).padding(6).width(Fill).style(style::panel),
             row![
                 text("GIAI ĐOẠN").width(145),
                 text("AGENT").width(Fill),
@@ -2162,7 +2260,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     .padding(9)
                     .style(style::select)
                     .width(148),
-                    button(text("Chọn .md").size(14))
+                    button(text(p.custom.as_ref().map_or("Chọn .md", |(name, _)| name.as_str())).size(13))
                         .style(style::ghost)
                         .padding([9, 14])
                         .on_press(Msg::AgentPick(i))
@@ -2172,12 +2270,12 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 .align_y(iced::Center),
             );
         }
-        rows=rows.push(text("Đánh dấu Review hoặc Kiểm thử để chạy thêm phiên độc lập. Phân tích AI và build APK vẫn bật theo từng dự án. Tệp .md chỉ cung cấp nội dung hướng dẫn.").size(14).color(SUB));
+        rows=rows.push(text("Đánh dấu Review hoặc Kiểm thử để chạy thêm phiên độc lập. Phân tích AI và build APK vẫn bật theo từng dự án. Tệp .md chỉ cung cấp nội dung hướng dẫn.").size(14).color(sub()));
         let dirty = settings != &a.data.agents;
         let controls = row![
             text(if dirty { "Chưa lưu" } else { "Đã lưu" })
                 .color(if dirty {
-                    style::AMBER
+                    style::amber()
                 } else {
                     style::accent(Done)
                 })
@@ -2216,7 +2314,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             let form=column![
                 text("Kết nối ClickUp").font(BOLD).size(25),
                 credentials(a),
-                text("NeuraTask tự tìm Workspace. Token được lưu trong kho bảo mật sau khi đồng bộ thành công.").size(14).color(SUB),
+                text("NeuraTask tự tìm Workspace. Token được lưu trong kho bảo mật sau khi đồng bộ thành công.").size(14).color(sub()),
                 row![
                     button("Quay lại")
                         .style(style::ghost)
@@ -2240,11 +2338,11 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             .spacing(13)
             .width(Fill);
             let intro = column![
-                bot::avatar(a.t, a.motion && a.focused, a.busy, CYAN, 158.),
+                bot::avatar(a.t, a.motion && a.focused, a.busy, cyan(), 158.),
                 text("Tìm công việc của bạn").size(18).font(BOLD),
                 text("Sau khi kết nối, bạn có thể chọn dự án và liên kết với thư mục trên máy.")
                     .size(15)
-                    .color(SUB)
+                    .color(sub())
                     .width(260)
                     .center()
             ]
@@ -2276,7 +2374,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 .line_height(iced::widget::text::LineHeight::Relative(1.18)),
             text("Kết nối Workspace để xem task, phân tích yêu cầu và mở phiên Claude.")
                 .size(16)
-                .color(SUB)
+                .color(sub())
                 .line_height(iced::widget::text::LineHeight::Relative(1.45)),
             button(text("Kết nối ClickUp").size(16).font(BOLD))
                 .padding([14, 23])
@@ -2293,7 +2391,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         });
         let greeting = row![
             hello,
-            bot::avatar(a.t, a.motion && a.focused, a.busy, CYAN, 236.)
+            bot::avatar(a.t, a.motion && a.focused, a.busy, cyan(), 236.)
         ]
         .align_y(iced::Center)
         .spacing(10);
@@ -2368,7 +2466,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                             text(choice.name.clone())
                                 .size(16)
                                 .font(BOLD)
-                                .color(FG)
+                                .color(fg())
                                 .width(Fill)
                         ]
                         .spacing(9)
@@ -2376,7 +2474,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         row![
                             style::badge(choice.label(), choice.color()),
                             horizontal_space(),
-                            text(choice.id.clone()).size(12).color(SUB)
+                            text(choice.id.clone()).size(12).color(sub())
                         ]
                         .spacing(5)
                         .align_y(iced::Center)
@@ -2399,7 +2497,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 text(format!("{} chưa liên kết", counts[0]))
                     .size(13)
                     .font(BOLD)
-                    .color(style::AMBER)
+                    .color(style::amber())
             ]
             .align_y(iced::Center),
         );
@@ -2410,7 +2508,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 } else {
                     "Không có dự án phù hợp."
                 })
-                .color(SUB)
+                .color(sub())
                 .size(14),
             );
         }
@@ -2476,7 +2574,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             container(
                 row![
                     head,
-                    bot::avatar(a.t, a.motion && a.focused, a.busy, CYAN, 72.)
+                    bot::avatar(a.t, a.motion && a.focused, a.busy, cyan(), 72.)
                 ]
                 .align_y(iced::Center),
             )
@@ -2607,15 +2705,16 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 .push(
                     text("Agent tự đọc mã và tài liệu trên nhánh Git hiện tại khi bắt đầu task.")
                         .size(14)
-                        .color(SUB),
+                        .color(sub()),
                 )
                 .push(
-                    button(if a.advanced {
-                        "Thu gọn"
-                    } else {
-                        "Nâng cao…"
-                    })
-                    .style(button::text)
+                    button(row![
+                        text("Cấu hình nâng cao").width(Fill),
+                        canvas(DisclosureArrow { expanded: a.advanced, color: sub() })
+                            .width(12).height(12),
+                    ].align_y(iced::Center))
+                    .padding([8, 12]).width(Fill)
+                    .style(style::ghost)
                     .on_press(Msg::Advanced),
                 );
             if a.advanced {
@@ -2650,7 +2749,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 if p.android() {
                     right=right.push(text("Thư mục đầu ra APK").font(BOLD).size(15))
                         .push(row![text_input("app/build/outputs/apk/debug",&p.apk_dir).on_input(|v|Msg::Set(9,v)).padding(9).style(style::field),button("Chọn thư mục").padding(9).style(style::ghost).on_press(Msg::Pick(9))].spacing(8).align_y(iced::Center))
-                        .push(text("Agent tự chọn lệnh build. NeuraTask chỉ gửi khi tìm thấy đúng một APK mới trong thư mục này hoặc thư mục con.").size(14).color(SUB));
+                        .push(text("Agent tự chọn lệnh build. NeuraTask chỉ gửi khi tìm thấy đúng một APK mới trong thư mục này hoặc thư mục con.").size(14).color(sub()));
                 }
                 right = right.push(
                     row![
@@ -2693,7 +2792,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                                 "Agent QA chỉ kiểm tra chức năng thay đổi và vai trò bị ảnh hưởng. Ghi kịch bản hoặc đường dẫn trong repo, không nhập thông tin đăng nhập."
                             } else {
                                 "Đang dùng bộ test ngoài. Xóa đường dẫn bộ test và lưu để chuyển sang Agent QA theo vai trò."
-                            }).size(14).color(SUB)
+                            }).size(14).color(sub())
                         ].spacing(6),
                     )
                     .push(
@@ -2710,6 +2809,16 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 right = right
                     .push(text("Claude CLI dùng phiên đăng nhập Claude.ai trên máy.").size(14));
             }
+            if current.is_some() {
+                bar = bar.push(if a.confirm == "remove" {
+                    go("Xác nhận gỡ", Action::Remove(p.id.clone())).style(button::danger)
+                } else {
+                    button("Gỡ liên kết")
+                        .on_press_maybe(current.is_some().then_some(Msg::Confirm("remove".into())))
+                        .style(button::text)
+                });
+                bar = bar.push(horizontal_space());
+            }
             bar = bar.push(
                 button(text("Lưu liên kết").font(BOLD))
                     .style(style::main_button)
@@ -2719,15 +2828,6 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                             .then(|| Msg::Go(Action::Link(p.clone()))),
                     ),
             );
-            if current.is_some() {
-                bar = bar.push(if a.confirm == "remove" {
-                    go("Xác nhận gỡ", Action::Remove(p.id)).style(button::danger)
-                } else {
-                    button("Gỡ liên kết")
-                        .on_press_maybe(current.is_some().then_some(Msg::Confirm("remove".into())))
-                        .style(button::text)
-                });
-            }
         }
     } else {
         let mut filters = vec!["Tất cả".to_string(), "Cần tôi xử lý".into(), "Lỗi".into()];
@@ -2738,33 +2838,25 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             ]
             .map(|p| p.label().to_string()),
         );
-        let filters_row = row![
-            column![
-                text("Trạng thái").size(12).color(SUB),
-                pick_list(filters, Some(a.filter.clone()), Msg::Filter)
-                    .style(style::select)
-                    .text_size(14)
-                    .padding(8)
-                    .width(Fill)
-            ]
-            .spacing(4)
-            .width(FillPortion(6)),
-            column![
-                text("Sắp xếp").size(12).color(SUB),
-                pick_list(
-                    ["Ưu tiên", "Hạn gần", "Tên A–Z", "ID"],
-                    Some(a.order),
-                    Msg::Sort
-                )
-                .style(style::select)
-                .text_size(14)
-                .padding(8)
-                .width(Fill)
-            ]
-            .spacing(4)
-            .width(FillPortion(5))
-        ]
-        .spacing(8);
+        let picker_text = if a.size.width < 1010. { 11 } else { 12 };
+        let sort_picker = pick_list(["Ưu tiên", "Hạn gần", "Tên A–Z", "ID"], Some(a.order), Msg::Sort)
+            .style(style::select).text_size(picker_text).padding([7, 9]).width(FillPortion(4));
+        let quick_labels = ["Tất cả", Info.label(), Wait.label(), Ready.label(), Review.label(), "Lỗi"];
+        let mut quick_filters = row![].spacing(5);
+        for label in quick_labels {
+            let selected = a.filter == label;
+            quick_filters = quick_filters.push(
+                button(text(label).size(12)).padding([5, 8]).style(move |theme, status| {
+                    if selected { style::main_button(theme, status) } else { style::ghost(theme, status) }
+                }).on_press(Msg::Filter(label.into()))
+            );
+        }
+        let extra_filter = !quick_labels.contains(&a.filter.as_str());
+        quick_filters = quick_filters.push(
+            pick_list(filters, extra_filter.then(|| a.filter.clone()), Msg::Filter)
+                .placeholder("Thêm").width(if extra_filter { 118 } else { 67 })
+                .style(style::select).text_size(11).padding([5, 7])
+        );
         list = list.spacing(12);
         let mut visible = Vec::new();
         let mut grouped = std::collections::BTreeMap::<String, (String, Vec<&Job>)>::new();
@@ -2818,7 +2910,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 .padding([7, 9])
                 .width(Fill)
                 .on_press_maybe(q.is_empty().then_some(Msg::Fold(key)))]
-            .spacing(3);
+            .spacing(7);
             if folded {
                 list = list.push(group);
                 continue;
@@ -2831,11 +2923,11 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             for j in tasks {
                 let running = a.activity.as_ref().is_some_and(|x| x.id == j.id);
                 let accent = if running {
-                    STEEL
+                    steel()
                 } else if j.inactive {
-                    SUB
+                    sub()
                 } else if !j.error.is_empty() {
-                    ROSE
+                    rose()
                 } else {
                     style::accent(j.phase)
                 };
@@ -2845,59 +2937,55 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     "Không còn được giao"
                 } else if !j.error.is_empty() {
                     "Lỗi"
+                } else if j.already_implemented() {
+                    "Đã đúng yêu cầu"
                 } else {
                     j.phase.label()
                 };
                 let session = a.parked.iter().find(|t| t.id == j.id && !t.ended);
                 let terminal_label = session.map(|t| format!("Terminal {}", t.slot + 1));
                 let status_label = terminal_label.unwrap_or_else(|| label.to_owned());
-                let mut status =
-                    row![container(style::status_badge(status_label, accent)).width(Fill)]
-                        .spacing(10)
-                        .align_y(iced::Center);
-                if j.deadline > 0 && j.phase != Done && !j.inactive {
-                    if let Some(time) = chrono::DateTime::from_timestamp_millis(j.deadline as i64) {
-                        status =
-                            status.push(
-                                text(format!(
-                                    "Hạn {}",
-                                    time.with_timezone(&chrono::Local).format("%d/%m")
-                                ))
-                                .size(12)
-                                .color(if j.deadline < now() { ROSE } else { SUB }),
-                            );
-                    }
-                }
-                let current = j.id == a.selected;
-                let marker = container(Space::new(4, 34)).style(move |_| container::Style {
-                    background: current.then_some(project_color.into()),
-                    border: iced::Border {
-                        radius: 3.into(),
-                        ..Default::default()
+                let remote = j.remote.trim();
+                let clickup_color = style::clickup_status_color(remote, &j.remote_color);
+                let clickup = format!("ClickUp · {}", if remote.is_empty() { "—" } else { remote });
+                let created = j.created_at.and_then(local_date).map_or_else(
+                    || "Tạo —".into(),
+                    |time| {
+                        use chrono::Datelike;
+                        let format = if time.year() == chrono::Local::now().year() {
+                            "%d/%m"
+                        } else {
+                            "%d/%m/%y"
+                        };
+                        format!("Tạo {}", time.format(format))
                     },
-                    ..Default::default()
-                });
+                );
+                let current_time = now();
+                let urgent = j.deadline > 0 && j.deadline <= current_time.saturating_add(86_400_000)
+                    && j.phase != Done && !j.inactive;
+                let (card_date, date_color) = local_date(j.deadline).filter(|_| urgent)
+                    .map_or((created, sub()), |time| (format!("Hạn {}", time.format("%d/%m")), rose()));
+                let remote_status = text(clickup).size(12).font(style::MEDIUM).color(clickup_color)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Fill);
+                let current = j.id == a.selected;
                 group = group.push(
-                    button(
+                    button(column![
                         row![
-                            marker,
-                            column![
-                                text(&j.title)
-                                    .size(15)
-                                    .font(if current { BOLD } else { style::MEDIUM })
-                                    .color(if current { project_color } else { FG })
-                                    .line_height(iced::widget::text::LineHeight::Relative(1.3))
-                                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                                    .width(Fill),
-                                status
-                            ]
-                            .spacing(4)
-                            .width(Fill)
-                        ]
-                        .spacing(10)
-                        .align_y(iced::Center),
-                    )
-                    .padding([8, 10])
+                            text(&j.id).font(iced::Font::MONOSPACE).size(10).color(sub()),
+                            container(text(status_label).size(10).font(style::MEDIUM).color(accent))
+                                .padding([2, 5]).style(style::tint(accent)),
+                            horizontal_space(),
+                            text(card_date).size(11).color(date_color).wrapping(iced::widget::text::Wrapping::None)
+                        ].spacing(4).align_y(iced::Center),
+                        container(text(excerpt(&j.title, 76)).size(15)
+                            .font(if current { BOLD } else { style::MEDIUM })
+                            .color(if current { project_color } else { fg() })
+                            .line_height(iced::widget::text::LineHeight::Relative(1.25))
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                            .width(Fill)).max_height(38.).clip(true),
+                        remote_status
+                    ].spacing(5).width(Fill))
+                    .padding([8, 8])
                     .width(Fill)
                     .style(style::task_row(current, project_color))
                     .on_press(Msg::Select(j.id.clone())),
@@ -2906,21 +2994,18 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             list = list.push(group);
         }
         let current = options.iter().find(|o| o.0 == a.scope_key).cloned();
-        left = left
-            .push(
-                pick_list(options, current, |o| Msg::TaskScope(o.0))
-                    .width(Fill)
-                    .padding(8)
-                    .text_size(14)
-                    .style(style::select),
-            )
-            .push(filters_row)
-            .push(
-                text(format!("{} task", visible.len()))
-                    .size(12)
-                    .font(style::MEDIUM)
-                    .color(SUB),
-            );
+        left = column![
+            row![text("Công việc").size(20).font(BOLD).width(Fill),
+                container(text(format!("{} task", visible.len())).size(12).color(sub()))
+                    .padding([3, 8]).style(style::pill_group)]
+                .align_y(iced::Center),
+            text_input("Tìm task, dự án hoặc ID", &a.query).style(style::field)
+                .size(13).on_input(|v| Msg::Set(11, v)).padding([8, 11]),
+            row![pick_list(options, current, |o| Msg::TaskScope(o.0))
+                    .width(FillPortion(6)).padding([7, 9]).text_size(picker_text).style(style::select),
+                sort_picker].spacing(7),
+            quick_filters.wrap()
+        ].spacing(9);
         if let Some(j) = visible.iter().find(|j| j.id == a.selected) {
             let draft = a.drafts.get(&j.id).cloned().unwrap_or_default();
             let editable =
@@ -2932,11 +3017,11 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             let dirty = editable && note != j.note.trim();
             let live = a.activity.as_ref().filter(|x| x.id == j.id);
             let color = if live.is_some() {
-                STEEL
+                steel()
             } else if j.error.is_empty() {
                 style::accent(j.phase)
             } else {
-                ROSE
+                rose()
             };
             let overview = a.tab == TaskTab::Overview;
             let analysis_tab = a.tab == TaskTab::Analysis;
@@ -2958,16 +3043,16 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 text(excerpt(&project_name, 32))
                     .size(15)
                     .font(BOLD)
-                    .color(project_color)
-                    .width(Fill),
-                text(j.id.clone()).size(14).color(SUB),
+                    .color(project_color),
+                text(j.id.clone()).font(iced::Font::MONOSPACE).size(12).color(sub()),
+                horizontal_space(),
                 style::badge(
                     if j.inactive {
                         "Đã ngừng giao"
                     } else if !j.error.is_empty() && live.is_none() {
                         "Có lỗi"
                     } else {
-                        live.map(|r| r.phase).unwrap_or(j.phase.label())
+                        live.map(|r| r.phase).unwrap_or(if j.already_implemented() { "Đã đúng yêu cầu" } else { j.phase.label() })
                     },
                     color
                 )
@@ -2991,6 +3076,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             } else {
                 match j.phase {
                     Info => "Bạn có thể bổ sung ở Ghi chú hoặc hỏi tester.",
+                    Ready if j.already_implemented() => "Mã nguồn hiện tại đã đáp ứng yêu cầu. Không cần sửa mã.",
                     Ready => "Yêu cầu đã rõ. Bạn có thể bắt đầu thực thi.",
                     Analyze => "Mình sẽ đọc yêu cầu và ghi chú khi bạn phân tích.",
                     Link => "Liên kết thư mục mã nguồn để mình bắt đầu.",
@@ -3006,7 +3092,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             };
             let mut meta = if overview {
                 row![
-                    bot::avatar(a.t, a.motion && a.focused, live.is_some(), CYAN, 64.),
+                    bot::avatar(a.t, a.motion && a.focused, live.is_some(), cyan(), 64.),
                     column![
                         text("NeuraTask")
                             .size(13)
@@ -3020,7 +3106,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 .spacing(8)
                 .align_y(iced::Center)
             } else {
-                row![horizontal_space()].align_y(iced::Center)
+                row![].align_y(iced::Center)
             };
             let shortcut = |label: &'static str, msg: Option<Msg>| {
                 button(text(label).size(13).font(BOLD))
@@ -3069,6 +3155,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     );
                 }
             } else if terminal::allowed(j) && (!j.session.is_empty() || (a.busy && j.phase == Run))
+                && !(overview && live.is_some_and(|activity| activity.phase == "Lập trình"))
             {
                 meta = meta.push(
                     tooltip(
@@ -3089,25 +3176,36 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     .padding(8),
                 );
             }
+            let current_step = match j.phase {
+                Link => 0,
+                Analyze | Info | Ready | Question | Wait if j.start == 0 => 1,
+                Build | Upload | Close | Done => 4,
+                Audit | Check | Roles | Review => 3,
+                _ => 2,
+            };
+            let mut steps = row![].spacing(5).align_y(iced::Center);
+            for (index, label) in ["ClickUp", "Phân tích", "Lập trình", "Review & QA", "Hoàn tất / APK"].into_iter().enumerate() {
+                if index != 0 {
+                    steps = steps.push(text("›").font(iced::Font::DEFAULT).size(12).color(sub()));
+                }
+                let color = if index == current_step && has_error {
+                    rose()
+                } else if index == current_step {
+                    cyan()
+                } else if index < current_step {
+                    style::accent(Done)
+                } else {
+                    sub()
+                };
+                let label = if index < current_step { format!("✓ {label}") } else { label.to_owned() };
+                let chip = container(text(label).size(12).font(style::MEDIUM).color(color)).padding([4, 8]);
+                steps = steps.push(if index <= current_step { chip.style(style::pill_group) } else { chip });
+            }
             let tab = |label: &'static str, mode| {
                 let selected = a.tab == mode;
-                column![
-                    button(
-                        text(label)
-                            .font(if selected { BOLD } else { style::MEDIUM })
-                            .size(14)
-                            .color(if selected { CYAN } else { SUB })
-                            .center()
-                            .width(Fill)
-                    )
-                    .width(Fill)
-                    .padding([10, 1])
-                    .style(style::tab(selected))
-                    .on_press(Msg::TaskTab(mode)),
-                    container(Space::new(Fill, 2)).style(move |_| container::Style::default()
-                        .background(if selected { CYAN } else { style::EDGE }))
-                ]
-                .width(FillPortion(1))
+                button(text(label).font(if selected { BOLD } else { style::MEDIUM }).size(12))
+                    .padding([7, 12]).style(style::glass_nav(selected))
+                    .on_press(Msg::TaskTab(mode))
             };
             let tabs = row![
                 tab("Tổng quan", TaskTab::Overview),
@@ -3138,12 +3236,14 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     identity,
                     text(&j.title)
                         .font(BOLD)
-                        .size(29)
+                        .size(21)
                         .line_height(iced::widget::text::LineHeight::Relative(1.18))
-                        .color(FG)
+                        .color(fg())
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .width(Fill),
-                    tabs,
+                    steps,
+                    container(tabs).padding(4).style(style::pill_group),
+                    container(Space::new(Fill, 1)).style(style::divider),
                 ]
                 .spacing(10),
             );
@@ -3157,19 +3257,21 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         .style(style::assistant)
                         .into()
                 });
-            } else if !dirty {
-                bar = bar.push(meta.width(Fill));
+            } else if !dirty && a.tab != TaskTab::Notes {
+                bar = bar.push(meta);
             }
             if overview {
+                right = right.push(container(clickup_task_metadata(j)).padding([9, 12])
+                    .width(Fill).style(style::panel));
                 if let Some(activity) = live.filter(|run| run.phase == "Phân tích") {
                     let mut progress = column![
                         row![
                             text(&activity.stage)
                                 .font(BOLD)
-                                .color(STEEL)
+                                .color(steel())
                                 .size(16)
                                 .width(Fill),
-                            text(activity.elapsed()).size(16).font(BOLD).color(STEEL)
+                            text(activity.elapsed()).size(16).font(BOLD).color(steel())
                         ]
                         .spacing(8),
                     ]
@@ -3181,13 +3283,13 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         )).size(14));
                     }
                     if !activity.detail.is_empty() {
-                        progress = progress.push(text(&activity.detail).color(SUB).size(14));
+                        progress = progress.push(text(&activity.detail).color(sub()).size(14));
                     }
                     right = right.push(
                         container(progress)
                             .width(Fill)
                             .padding(14)
-                            .style(style::tint(STEEL)),
+                            .style(style::tint(steel())),
                     );
                 }
 
@@ -3202,8 +3304,8 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         container(
                             column![
                                 row![
-                                    text(&run.stage).font(BOLD).color(STEEL).width(Fill),
-                                    text(run.elapsed()).color(STEEL)
+                                    text(&run.stage).font(BOLD).color(steel()).width(Fill),
+                                    text(run.elapsed()).color(steel())
                                 ]
                                 .spacing(8),
                                 text(excerpt(latest, 140)).size(14),
@@ -3216,7 +3318,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         )
                         .width(Fill)
                         .padding(14)
-                        .style(style::tint(STEEL)),
+                        .style(style::tint(steel())),
                     );
                 }
                 if live.is_none()
@@ -3225,14 +3327,11 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     && a.confirm != "ask-tester"
                 {
                     right = right.push(
-                        column![
-                            text("Yêu cầu").size(17).font(BOLD).color(FG),
-                            text(excerpt(&j.desc, 220))
-                                .size(16)
-                                .color(FG)
+                        container(column![
+                            text("YÊU CẦU").size(12).font(BOLD).color(sub()),
+                            text(excerpt(&j.desc, 220)).size(14).color(fg())
                                 .line_height(iced::widget::text::LineHeight::Relative(1.45))
-                        ]
-                        .spacing(5),
+                        ].spacing(7)).padding(15).width(Fill).style(style::panel),
                     );
                 }
             }
@@ -3251,21 +3350,45 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     .align_y(iced::Center),
                 );
             }
+            let quick_note = overview && editable && live.is_none() && j.phase == Info
+                && editor.is_some() && a.confirm != "ask-tester";
+            let note_panel = |content: &'a text_editor::Content, compact: bool| {
+                let id = j.id.clone();
+                let mut field = text_editor(content)
+                    .height(if compact { 105. } else { (a.size.height * 0.32).clamp(135., 320.) })
+                    .padding(11).size(15)
+                    .placeholder("Nhập câu trả lời, quy tắc nghiệp vụ hoặc kết quả mong đợi…");
+                if !a.busy {
+                    field = field.on_action(move |action| Msg::NoteEdit(id.clone(), action));
+                }
+                let state = if dirty { "Chưa lưu" } else if j.note.is_empty() { "Riêng tư" } else { "Đã lưu" };
+                let mut panel = column![
+                    row![text(if compact { "Ghi chú riêng (đồng bộ tab Ghi chú)" } else { "Ghi chú riêng" })
+                        .font(BOLD).size(if compact { 12 } else { 14 }), horizontal_space(),
+                        style::badge(state, if dirty { style::amber() } else { cyan() })].align_y(iced::Center),
+                    field,
+                    text("Agent sẽ đọc khi phân tích và thực thi. Không cập nhật mô tả ClickUp.").size(13).color(sub())
+                ].spacing(7).width(Fill);
+                if compact && dirty {
+                    panel = panel.push(go("Lưu và phân tích lại", Action::Note(j.id.clone(), j.revision, note.clone(), true)));
+                }
+                container(panel).width(Fill).padding(10).style(style::panel)
+            };
             let has_report = !j.report.is_empty() && !matches!(j.phase, Analyze | Link);
             if analysis_tab && !has_report {
                 right = right.push(
                     text(if live.is_some() {
                         "Claude đang phân tích. Báo cáo sẽ hiện ở đây khi hoàn tất."
                     } else {
-                        "Chưa có báo cáo. Chọn Phân tích lại ở Tổng quan."
+                        "Chưa có báo cáo. Mở Tổng quan để chạy phân tích."
                     })
-                    .color(SUB)
+                    .color(sub())
                     .size(15),
                 );
             }
             if has_report && (analysis_tab || (overview && live.is_none() && j.start == 0)) {
                 let details = analysis_tab;
-                let mut tabs = row![text("Gửi tester").font(BOLD).size(17).width(Fill)]
+                let mut tabs = row![text("Gửi tester").font(BOLD).size(13).width(Fill)]
                     .spacing(6)
                     .align_y(iced::Center);
                 if !details {
@@ -3296,19 +3419,38 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                             .on_press_maybe((!a.busy).then_some(Msg::Confirm("ask-tester".into()))),
                     );
                 }
-                if !details {
-                    right = right.push(tabs);
-                }
                 if details {
                     let mut settings = markdown::Settings::with_text_size(16);
                     settings.h1_size = iced::Pixels(22.);
                     settings.h2_size = iced::Pixels(19.);
                     settings.h3_size = iced::Pixels(17.);
                     let mut palette = markdown::Style::from_palette(style::theme().palette());
-                    palette.inline_code_color = CYAN;
-                    palette.inline_code_highlight.background = iced::Background::Color(style::BG);
+                    palette.inline_code_color = cyan();
+                    palette.inline_code_highlight.background = iced::Background::Color(style::bg());
                     let rendered: Element<'_, markdown::Url> =
                         markdown::view(&a.preview.items, settings, palette);
+                    let mut references = Vec::new();
+                    for reference in j.report.split('`').skip(1).step_by(2).chain(
+                        j.report.lines().filter_map(|line| {
+                            line.strip_suffix(')').and_then(|line| line.rsplit_once(" (")).map(|(_, path)| path)
+                        })
+                    ) {
+                        let file = reference.split(':').next().unwrap_or("");
+                        if file.contains('.') && !file.starts_with('.') && !file.contains("://")
+                            && !reference.chars().any(char::is_whitespace) && !references.contains(&reference)
+                        {
+                            references.push(reference);
+                            if references.len() == 6 { break; }
+                        }
+                    }
+                    if !references.is_empty() {
+                        let chips = row(references.into_iter().map(|reference| {
+                            button(text(reference).font(iced::Font::MONOSPACE).size(12))
+                                .padding([5, 8]).style(style::ghost)
+                                .on_press(Msg::CopyReference(reference.to_owned())).into()
+                        })).spacing(6).wrap();
+                        right = right.push(chips);
+                    }
                     right = right.push(
                         container(rendered.map(|_| Msg::IgnoreLink))
                             .padding(12)
@@ -3316,17 +3458,23 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                             .style(style::panel),
                     );
                 } else {
-                    right = right.push(
-                        container(
-                            text(&a.preview.brief)
-                                .size(16)
-                                .color(FG)
-                                .line_height(iced::widget::text::LineHeight::Relative(1.5)),
-                        )
-                        .padding(14)
-                        .width(Fill)
-                        .style(style::tint(CYAN)),
-                    );
+                    let tester = column![
+                        tabs,
+                        container(text(&a.preview.brief).size(13).color(fg())
+                            .line_height(iced::widget::text::LineHeight::Relative(1.55)))
+                        .padding(11).width(Fill).style(style::panel)
+                    ].spacing(8).width(Fill);
+                    let tester = container(tester).width(Fill).padding(14).style(style::panel);
+                    if let Some(editor) = editor.filter(|_| quick_note) {
+                        let notes = note_panel(editor, true);
+                        right = if a.size.width >= 1240. {
+                            right.push(row![tester, notes].spacing(12).align_y(iced::Alignment::Start))
+                        } else {
+                            right.push(tester).push(notes)
+                        };
+                    } else {
+                        right = right.push(tester);
+                    }
                 }
                 if askable && a.confirm == "ask-tester" {
                     let key = j.id.clone();
@@ -3361,7 +3509,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             if overview {
                 if !j.inquiry.tag.is_empty() && j.start == 0 {
                     if j.inquiry.thread.is_empty() {
-                        right=right.push(text("Chưa xác nhận được kết quả gửi. Bot sẽ kiểm tra và không tự gửi lại.").color(style::AMBER).size(14))
+                        right=right.push(text("Chưa xác nhận được kết quả gửi. Bot sẽ kiểm tra và không tự gửi lại.").color(style::amber()).size(14))
                     .push(go("Kiểm tra bình luận",Action::AskBrief(j.id.clone(),j.revision,String::new(),String::new())).style(style::ghost));
                     } else if j.inquiry.reply.is_empty() {
                         right = right.push(
@@ -3369,7 +3517,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                                 "Đã gửi trên ClickUp · Chờ tester {} trả lời",
                                 j.inquiry.tester
                             ))
-                            .color(STEEL)
+                            .color(steel())
                             .size(14),
                         );
                     } else {
@@ -3383,42 +3531,17 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             }
             if editable {
                 if let Some(content) = editor.filter(|_| a.tab == TaskTab::Notes) {
-                    let id = j.id.clone();
-                    let mut field = text_editor(content)
-                        .height((a.size.height * 0.32).clamp(135., 320.))
-                        .padding(11)
-                        .size(15)
-                        .placeholder("Nhập câu trả lời, quy tắc nghiệp vụ hoặc kết quả mong đợi…");
-                    if !a.busy {
-                        field = field.on_action(move |action| Msg::NoteEdit(id.clone(), action));
-                    }
-                    let state = if dirty {
-                        "Chưa lưu"
-                    } else if !j.note.is_empty() {
-                        "Đã lưu trên máy"
-                    } else {
-                        "Riêng tư"
-                    };
-                    right=right.push(column![
-                        row![text("Ghi chú riêng").font(BOLD).size(16),horizontal_space(),style::badge(state,if dirty{style::AMBER}else{CYAN})].align_y(iced::Center),
-                        field,
-                        text("Agent sẽ đọc khi phân tích và thực thi. Không cập nhật mô tả ClickUp.").size(13).color(SUB)
-                    ].spacing(7));
+                    right = right.push(note_panel(content, false));
                 }
-                if dirty {
-                    if j.phase != Link {
-                        bar = bar.push(go(
-                            "Lưu và phân tích lại",
-                            Action::Note(j.id.clone(), j.revision, note.clone(), true),
-                        ));
-                    }
-                    bar = bar.push(
-                        go(
-                            "Lưu riêng",
-                            Action::Note(j.id.clone(), j.revision, note, false),
-                        )
-                        .style(style::ghost),
-                    );
+                if a.tab == TaskTab::Notes || dirty {
+                    bar = bar.push(button("Lưu riêng").style(style::ghost).padding([7, 12])
+                        .on_press_maybe((!a.busy).then(|| Msg::Go(Action::Note(
+                            j.id.clone(), j.revision, note.clone(), false
+                        )))));
+                    bar = bar.push(button("Lưu và phân tích lại").style(style::main_button).padding([7, 12])
+                        .on_press_maybe((j.phase != Link && !a.busy).then(|| Msg::Go(Action::Note(
+                            j.id.clone(), j.revision, note.clone(), true
+                        )))));
                 }
             }
 
@@ -3442,7 +3565,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                             "Nhật ký phiên Claude".into()
                         })
                         .font(BOLD)
-                        .color(STEEL)
+                        .color(steel())
                         .size(16)
                         .width(Fill),
                         button(
@@ -3462,7 +3585,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         let mut rows = column![].spacing(10);
                         for entry in &h.entries {
                             let (stamp, body) = entry.split_once('\n').unwrap_or(("", entry));
-                            let mut block = column![text(stamp).size(12).color(SUB)].spacing(3);
+                            let mut block = column![text(stamp).size(12).color(sub())].spacing(3);
                             if ["Edit ", "Write ", "MultiEdit "]
                                 .iter()
                                 .any(|prefix| body.starts_with(prefix))
@@ -3471,9 +3594,9 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                                     let color = if line.starts_with("+ ") {
                                         iced::Color::from_rgb8(0, 112, 78)
                                     } else if line.starts_with("− ") {
-                                        ROSE
+                                        rose()
                                     } else {
-                                        FG
+                                        fg()
                                     };
                                     block = block.push(
                                         text(line)
@@ -3483,13 +3606,13 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                                     );
                                 }
                             } else {
-                                block = block.push(text(body).size(14).color(FG))
+                                block = block.push(text(body).size(14).color(fg()))
                             }
                             rows = rows.push(block);
                         }
                         if let Some(run) = live.filter(|run| !run.partial.is_empty()) {
                             rows = rows.push(column![
-                                text("Claude đang viết…").size(12).color(STEEL),
+                                text("Claude đang viết…").size(12).color(steel()),
                                 text(&run.partial).size(14)
                             ]);
                         }
@@ -3504,14 +3627,14 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                             .push(
                                 text("Chỉ hiển thị trên máy đến khi thoát ứng dụng")
                                     .size(12)
-                                    .color(SUB),
+                                    .color(sub()),
                             );
                     }
                     right = right.push(
                         container(panel)
                             .padding(12)
                             .width(Fill)
-                            .style(style::tint(STEEL)),
+                            .style(style::tint(steel())),
                     );
                 }
 
@@ -3524,8 +3647,10 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 if let Some(p) = j.cfg.as_ref().or(project) {
                     let line = |key: &'static str, value: String| {
                         row![
-                            text(key).size(14).color(SUB).width(104),
-                            text(value).size(14).width(Fill)
+                            text(key).size(14).color(sub()).width(104),
+                            button(text(value.clone()).size(13).font(iced::Font::MONOSPACE)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
+                                .padding([4, 7]).style(style::ghost).on_press(Msg::CopyReference(value))
                         ]
                         .spacing(6)
                     };
@@ -3539,17 +3664,17 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         repo = repo.push(
                             text("Nhánh gốc được xác định khi thực thi.")
                                 .size(13)
-                                .color(SUB),
+                                .color(sub()),
                         );
                     }
                     right = right.push(
                         container(repo)
                             .padding(12)
                             .width(Fill)
-                            .style(style::tint(CYAN)),
+                            .style(style::tint(cyan())),
                     );
                 } else {
-                    right = right.push(text("Chưa liên kết dự án.").color(SUB));
+                    right = right.push(text("Chưa liên kết dự án.").color(sub()));
                 }
                 if !j.passed.is_empty() {
                     right = right.push(text(format!("Đã kiểm thử • {}", j.passed.join(", "))))
@@ -3562,23 +3687,8 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             }
             if a.tab == TaskTab::ClickUp {
                 right = right
-                    .push(
-                        row![
-                            style::title("Yêu cầu ClickUp"),
-                            horizontal_space(),
-                            style::badge(&j.remote, CYAN)
-                        ]
-                        .align_y(iced::Center),
-                    )
-                    .push(
-                        row![
-                            text("Ngày tạo").size(14).font(style::MEDIUM),
-                            text(j.created_at.map_or_else(|| "Chưa có dữ liệu".into(), date))
-                                .size(14)
-                        ]
-                        .spacing(10)
-                        .align_y(iced::Center),
-                    )
+                    .push(style::title("Yêu cầu ClickUp"))
+                    .push(clickup_task_metadata(j))
                     .push(
                         text(if j.desc.trim().is_empty() {
                             "Chưa có mô tả."
@@ -3604,7 +3714,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         right = right.push(
                             text(format!("Tester trên task • {}", j.task_tester))
                                 .size(14)
-                                .color(SUB),
+                                .color(sub()),
                         );
                     }
                     right = right.push(
@@ -3647,7 +3757,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     right = right.push(
                     text("Khi thực thi, NeuraTask tạo worktree và cập nhật trạng thái theo List của task.")
                         .size(14)
-                        .color(SUB),
+                        .color(sub()),
                 );
                 }
                 if live.is_none() && !j.file_status.is_empty() {
@@ -3665,9 +3775,9 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         ))
                         .size(13)
                         .color(if sent == j.file_status.len() {
-                            SUB
+                            sub()
                         } else {
-                            style::AMBER
+                            style::amber()
                         }),
                     );
                 }
@@ -3678,7 +3788,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                             if item.ends_with("Đã gửi Claude") {
                                 style::accent(Done)
                             } else {
-                                style::AMBER
+                                style::amber()
                             },
                         ));
                     }
@@ -3763,11 +3873,12 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                                 .on_input(|s| Msg::Set(12, s)),
                         );
                     if j.phase == Question {
-                        right=right.push(text("Nhập câu trả lời để tiếp tục riêng với Agent. Để trống nếu muốn gửi câu hỏi lên ClickUp.").size(14).color(SUB));
+                        right=right.push(text("Nhập câu trả lời để tiếp tục riêng với Agent. Để trống nếu muốn gửi câu hỏi lên ClickUp.").size(14).color(sub()));
                     }
                 }
                 let label = match j.phase {
                     Info => "",
+                    Ready if j.already_implemented() => "",
                     Ready => "Thực thi",
                     Run if !j.session.is_empty() => "Tiếp tục và kiểm tra lại",
                     Tech => "Xác nhận & tiếp tục",
@@ -3798,7 +3909,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                                 }
                             ))
                             .size(14)
-                            .color(SUB),
+                            .color(sub()),
                         );
                         if j.phase == Build && !a.busy {
                             right = right.push(
@@ -3867,18 +3978,24 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         };
                         go("Thử lại phân tích", action)
                     } else {
-                        go("Phân tích lại", Action::Scan(j.id.clone())).style(style::ghost)
+                        go(j.analysis_button_label(), Action::Scan(j.id.clone())).style(style::ghost)
                     });
                 }
             }
             if overview && live.is_some() {
-                bar = bar.push(
-                    text("Bạn có thể xem task khác trong lúc mình làm việc.")
-                        .color(SUB)
-                        .size(14),
-                );
+                right = right.push(text("Bạn có thể xem task khác trong lúc mình làm việc.").color(sub()).size(13));
+                let (action, message) = if live.is_some_and(|activity| activity.phase == "Lập trình") {
+                    (
+                        if a.queued.as_ref() == Some(&j.id) { "Hủy chờ" } else { "Mở sau lượt này" },
+                        Msg::OpenTerm(j.id.clone()),
+                    )
+                } else {
+                    ("Xem nhật ký", Msg::TaskTab(TaskTab::History))
+                };
+                bar = bar.push(text("Agent đang chạy ngầm").color(steel()).size(13))
+                    .push(shortcut(action, Some(message)));
             }
-            if !overview && !dirty {
+            if !overview && !dirty && (a.tab != TaskTab::Notes || !editable) {
                 bar = bar.push(shortcut(
                     "Về tổng quan",
                     Some(Msg::TaskTab(TaskTab::Overview)),
@@ -3899,7 +4016,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 };
                 right = right
                     .push(text(title).size(25).font(BOLD))
-                    .push(text(guide).size(15).color(SUB));
+                    .push(text(guide).size(15).color(sub()));
             } else {
                 if !a.data.team.is_empty() {
                     right = right.push(text("Chưa có task đang mở được giao cho bạn.").size(20));
@@ -3921,7 +4038,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     .height(Fill)
             )
         )
-        .width(FillPortion(2))
+        .width((a.size.width * 0.28).clamp(238., 330.))
         .height(Fill)
         .style(style::rail)
         .padding([18, 16]),
@@ -3929,20 +4046,24 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         container(
             detail_head
                 .push(
-                    scrollable(right.width(Fill).padding(iced::Padding::new(0.).right(8.)))
+                    container(scrollable(right.width(Fill).padding(
+                        iced::Padding::new(0.).right(8.).bottom(20.)
+                    ))
                         .id(scrollable::Id::new("details"))
                         .direction(scrollable::Direction::Vertical(
                             scrollable::Scrollbar::new().width(6.).scroller_width(6.)
                         ))
                         .style(style::scroll)
-                        .height(Fill)
+                        .height(Fill))
+                        .height(Fill).clip(true)
                 )
-                .push(bar)
-                .spacing(12)
+                .push(container(container(bar.wrap()).padding([5, 8]).style(style::action_footer))
+                    .width(Fill).align_right(Fill).padding(iced::Padding::new(0.).top(5.).bottom(3.)))
+                .spacing(10)
         )
-        .width(FillPortion(5))
+        .width(Fill)
         .height(Fill)
-        .padding([18, 23])
+        .padding([14, 20])
         .style(style::surface)
     ]
     .spacing(0)
