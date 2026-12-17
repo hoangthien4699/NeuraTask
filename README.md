@@ -20,6 +20,8 @@ Bản macOS 0.13.0 được đóng gói ở chế độ release, ưu tiên GPU q
 
 Chạy `cargo run --release --features gpu -- --ui-benchmark` để đo số lần dựng biểu tượng trong 9 giây trên cửa sổ riêng không truy cập SQLite hay ClickUp. Phép đo này không đếm số khung được màn hình vật lý hiển thị.
 
+Trên Windows, `run-windows.ps1` bật tăng tốc đồ họa và giữ bộ vẽ phần mềm dự phòng. Dùng `NeuraTask.exe --ui-benchmark-scroll` để cuộn danh sách 240 task mẫu trong 30 giây và kiểm tra tải giao diện.
+
 
 Mèo máy THS chớp mắt, vẫy tay, nhìn theo con trỏ trong cửa sổ và từ từ nhìn về giữa khi con trỏ rời cửa sổ. Bấm vào mèo để thấy mèo cười khi bật chuyển động. Xanh dương báo sẵn sàng, xanh lá báo hoàn tất, vàng báo cần thao tác, tím báo chờ phản hồi hoặc kiểm tra. Nút **Tắt chuyển động** trên thanh trên cùng dừng hoạt ảnh và ghi nhớ lựa chọn khi mở lại ứng dụng.
 
@@ -112,7 +114,7 @@ Khi phân tích bằng Claude CLI, hai phần được tạo cùng lúc. Với b
 
 ## Agent theo giai đoạn
 
-Vào **Agent** để chọn vai trò và model Claude cho phân tích, lập trình, review, kiểm thử và build APK. **Dùng gợi ý** điền Opus, Sonnet, Opus, Sonnet, Haiku theo thứ tự trên và bật hai lượt kiểm tra độc lập. Chỉ **Lưu cấu hình** mới áp dụng cho các dự án. Các task đã bắt đầu giữ cấu hình tại thời điểm thực thi. Mặc định model do CLI chọn và hai lượt kiểm tra độc lập tắt để tránh tăng mức sử dụng ngoài ý muốn.
+Vào **Agent** để chọn vai trò và model Claude cho phân tích, lập trình, Review, QA và build APK. **Dùng gợi ý** điền Opus, Sonnet, Opus, Sonnet, Haiku theo thứ tự trên. Chỉ **Lưu cấu hình** mới áp dụng cho các dự án. Các task đã bắt đầu giữ cấu hình tại thời điểm thực thi. Khi lập trình xong, task chờ bạn bấm **Chạy Review và QA**.
 
 **Chọn .md** nhập nội dung hướng dẫn từ tệp tin cậy, tối đa 32 KB. Bản sao hướng dẫn được lưu cục bộ và gửi cho Claude khi chạy bước đó. Không đặt thông tin bí mật trong tệp. NeuraTask bỏ phần YAML đầu tệp để kiểm soát riêng model và công cụ. Chọn lại tệp nếu sửa nội dung. Khi phân tích, Claude chỉ có các công cụ tìm kiếm và đọc tệp. Các bước còn lại dùng Agent được định nghĩa bằng `--agents` và chọn bằng `--agent`.
 
@@ -141,9 +143,9 @@ Khi bạn bật **Tự thực thi task đã phân tích rõ**, lần đồng b�
 
 Agent build bản đầu trong worktree và NeuraTask cài bản đó lên thiết bị đã chọn. QA báo thao tác và kết quả quan sát trên thiết bị. Khi QA đạt, Agent build một APK mới để gửi tester. Sau khi ClickUp xác nhận tệp, task chuyển sang **Chờ tester kiểm tra APK**. Khi tester đóng task trên ClickUp, NeuraTask ghi nhận hoàn tất. Nếu task ở trạng thái đang làm và có mô tả mới, NeuraTask chờ chỉ thị hoặc tiếp tục tự động theo tùy chọn dự án. Vòng sửa tiếp tục trên cùng worktree.
 
-Chọn **Bỏ qua QA và build APK** để gửi bản cho tester khi bạn muốn bỏ qua QA bằng Agent. NeuraTask dừng phiên Agent QA đang chạy. Nếu APK kiểm thử đang build hoặc đang cài lên thiết bị, app chờ thao tác đó kết thúc. Nhật ký ghi nhận việc bỏ qua QA. Sau khi xác nhận APK trên ClickUp, app cập nhật EST theo thời gian thực hiện và chuyển sang trạng thái kiểm thử của List nếu xác định được. List thiếu trạng thái kiểm thử phù hợp sẽ dùng trạng thái đang làm. Task tiếp tục chờ tester xác nhận.
+Nếu Review hoặc QA chưa đạt, xem báo cáo rồi chọn **Sửa tiếp** hoặc **Build APK khi QA chưa đạt**. Gửi APK trong trường hợp này cần xác nhận và được ghi vào nhật ký. Sau khi ClickUp xác nhận APK, app cập nhật EST và chuyển task sang trạng thái kiểm thử của List. Nếu List thiếu trạng thái phù hợp, app dùng trạng thái đang làm. Task tiếp tục chờ tester xác nhận.
 
-CLI tùy chỉnh nhận `action=build_apk`, `apk_dir`, `id`, `purpose`, `instruction` và trả `status` cùng `message`. Kết quả QA trên thiết bị cần có thêm `device_result` với `serial`, `steps` và `observed`. NeuraTask kiểm tra APK mới, AndroidManifest.xml và SHA-256 trước khi gửi.
+CLI tùy chỉnh nhận `action=build_apk`, `apk_dir`, `id`, `purpose`, `instruction` và trả `status` cùng `message`. Kết quả QA cần có `goals` gồm từng `goal`, `passed` và `evidence`. QA trên thiết bị trả thêm `device_result` với `serial`, `steps` và `observed`. NeuraTask kiểm tra APK mới, AndroidManifest.xml và SHA-256 trước khi gửi.
 
 ## Tài khoản và kiểm thử theo vai trò
 

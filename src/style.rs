@@ -130,6 +130,23 @@ fn glass_shadow(opacity: f32, depth: f32) -> iced::Shadow {
     }
 }
 
+pub fn glass_depth<'a>(
+    content: impl Into<Element<'a, Msg>>, radius: f32, light: f32, dark: f32, depth: f32,
+) -> Element<'a, Msg> {
+    if cfg!(feature = "gpu") {
+        // Iced's GPU gradient quads do not draw shadows. Use a solid
+        // transparent surface beneath the gradient to draw the same depth.
+        container(content).width(Fill).style(move |_| container::Style {
+            background: Some(C::TRANSPARENT.into()),
+            border: Border { radius: radius.into(), ..Default::default() },
+            shadow: glass_shadow(mode(light, dark), depth),
+            ..Default::default()
+        }).into()
+    } else {
+        content.into()
+    }
+}
+
 pub fn panel(_: &Theme) -> container::Style {
     container::Style {
         background: Some(if DARK.get() {
@@ -177,7 +194,7 @@ pub fn assistant(_: &Theme) -> container::Style {
             mode(iced::color!(0x0284c7).scale_alpha(0.74), iced::color!(0x0369a1).scale_alpha(0.48)))),
         text_color: Some(CHROME_TEXT),
         border: border(mode(C::WHITE.scale_alpha(0.36), iced::color!(0x7dd3fc).scale_alpha(0.28)), 16.),
-        shadow: glass_shadow(mode(0.20, 0.40), 5.),
+        shadow: if cfg!(feature = "gpu") { iced::Shadow::default() } else { glass_shadow(mode(0.20, 0.40), 5.) },
     }
 }
 pub fn rail(_: &Theme) -> container::Style {
@@ -468,7 +485,11 @@ pub fn task_row(on: bool, accent: C) -> impl Fn(&Theme, button::Status) -> butto
                 if raised { mode(0.93, 0.68) } else { mode(0.64, 0.32) })),
             border: border(if on { accent.scale_alpha(0.66) } else { glass_edge() }, 15.),
             text_color: fg(),
-            shadow: glass_shadow(if raised { 0.22 } else { 0.12 }, if raised { 4. } else { 2. }),
+            shadow: if cfg!(feature = "gpu") {
+                iced::Shadow::default()
+            } else {
+                glass_shadow(if raised { 0.22 } else { 0.12 }, if raised { 4. } else { 2. })
+            },
         }
     }
 }

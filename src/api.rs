@@ -569,7 +569,7 @@ impl Api {
         };
         let r = self.remote(j)?;
         if !j.qa_delivery_status.is_empty() && !j.uploaded.is_empty() {
-            return self.finish_skipped_upload(j, &r);
+            return self.finish_tester_delivery(j, &r);
         }
         if j.cfg.as_ref().is_some_and(Project::device_testing) || !j.qa_delivery_status.is_empty() {
             ensure!(!matches!(r["status"]["type"].as_str(), Some("closed" | "done"))
@@ -610,13 +610,13 @@ impl Api {
         j.pending.clear();
         if !j.qa_delivery_status.is_empty() {
             persist(j)?;
-            return self.finish_skipped_upload(j, &self.remote(j)?);
+            return self.finish_tester_delivery(j, &self.remote(j)?);
         }
         j.step(if j.cfg.as_ref().is_some_and(Project::device_testing) { Tester } else { Close });
         Ok(())
     }
 
-    fn finish_skipped_upload(&self, j: &mut Job, remote: &V) -> Result<()> {
+    fn finish_tester_delivery(&self, j: &mut Job, remote: &V) -> Result<()> {
         ensure!(matches_project(remote, &j.list), "Task đã chuyển dự án trên ClickUp");
         ensure!(remote["attachments"].as_array().is_some_and(|rows|
             rows.iter().any(|row| id(&row["id"]) == j.uploaded)),
@@ -859,7 +859,7 @@ mod simulations {
         job.skip_qa()?;
         assert_eq!(job.phase, Build);
         assert_eq!(job.qa_delivery_status, "Testing");
-        assert!(job.log.iter().any(|line| line.contains("bỏ qua QA")));
+        assert!(job.log.iter().any(|line| line.contains("Review hoặc QA chưa đạt")));
         assert!(job.skip_qa().is_err());
         let dir = work(&job);
         fs::create_dir_all(&dir)?;

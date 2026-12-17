@@ -1133,6 +1133,8 @@ fn task_progress_follows_the_worker_handoff_to_review_and_qa() {
     assert!(app.activity.as_ref().unwrap().applies_to(&app.data.jobs[0]));
 
     job.step(Tech);
+    job.blocked_stage = Some(Audit);
+    assert_eq!(task_step(&job), 3);
     job.qa_blocked = true;
     assert_eq!(task_step(&job), 3);
     assert!(!qa.applies_to(&job));

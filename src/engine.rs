@@ -133,43 +133,38 @@ pub fn default_cli() -> String {
         .unwrap_or_default()
 }
 fn agent(j: &mut Job, p: &Project, dir: &Path, blocks: crate::evidence::Blocks) -> Result<()> {
-    let input = json!({"tester_reply":j.inquiry.reply,"attachment_status":j.file_status,"comments":j.comments,"attachment_names":j.attachments,"roles":p.roles,"id":j.id,"title":j.title,"description":j.desc,"local_note":j.note,"analysis":j.report,"context":p.context()?,"previous":j.output,"answer":j.answer,"instruction":"Inspect the Git worktree, source, documentation and branch. Implement any missing change, run focused developer checks, and self-review the affected code even if the change is already committed. Developer checks cover this stage only. For example, a successful build at the current source revision and targeted code verification can complete this stage when runtime QA is configured separately. Reuse verified build results for the same unchanged sources from this session and state what was actually run. Do not mark independent Review, role-based QA or on-device QA as passed. Return status review when developer checks and self-review are complete, tech if a required developer check is blocked, or business for an unresolved requirement."});
+    let input = json!({"tester_reply":j.inquiry.reply,"attachment_status":j.file_status,"comments":j.comments,"attachment_names":j.attachments,"roles":p.roles,"id":j.id,"title":j.title,"description":j.desc,"local_note":j.note,"analysis":j.report,"context":p.context()?,"previous":j.output,"answer":j.answer,"instruction":"Inspect the Git worktree, source, docs and branch. Implement the agreed changes. End after editing the source. Do not run tests, build, install, or perform the separate review stage. Return status implemented with a concise summary of changed behavior and files, explicitly stating that testing has not been done. Return tech only if implementation itself is blocked, and business only for an unresolved requirement."});
     let v = invoke_files(j, p, dir, input, CODE, blocks, None)?;
     crate::evidence::delivered(j);
     let v = &v;
     j.output = id(&v["message"]);
     ensure!(!j.output.trim().is_empty(), "Thiếu báo cáo CLI");
     j.answer.clear();
-    let developer_checked = v["developer_checks_passed"].as_bool().unwrap_or(v["tests_passed"] == true);
-    let self_reviewed = v["self_reviewed"].as_bool().unwrap_or(v["reviewed"] == true);
     match id(&v["status"]).as_str() {
-        "tech" => j.step(Tech),
+        "tech" => {
+            j.blocked_stage = Some(Run);
+            j.step(Tech);
+        }
         "business" => {
             j.question.clear();
             j.step(Question)
         }
-        "review" if developer_checked && self_reviewed => {
+        "implemented" | "review" => {
             j.output += &format!(
                 "\n{}\n{}",
                 git(dir, &["diff", "--stat", &p.branch, "--"])?,
                 git(dir, &["status", "--short"])?
             );
             j.passed.clear();
-            j.step(next_check(p, CODE))
+            j.qa_blocked = false;
+            j.step(AwaitChecks)
         }
-        "review" => {
-            j.output.push_str("\n\nChưa đủ kết quả kiểm tra hoặc tự rà soát ở bước lập trình.");
-            j.step(Tech);
-        }
-        _ => bail!("Chưa xác nhận test và review hoặc trạng thái CLI sai"),
+        _ => bail!("CLI chưa xác nhận đã lập trình xong, hoặc trả trạng thái không hợp lệ"),
     }
     Ok(())
 }
 fn next_check(p: &Project, after: usize) -> Phase {
-    let claude = Path::new(&p.agent).file_stem().and_then(|s| s.to_str()) == Some("claude");
-    if claude && after < REVIEW && p.agents.review {
-        Audit
-    } else if after < QA && ((claude && p.agents.qa) || p.agent_tests() || p.device_testing()) {
+    if after == REVIEW {
         Check
     } else if !p.roles.is_empty() {
         Roles
@@ -207,20 +202,45 @@ fn qa_evidence(p: &Project, v: &V) -> Result<(String, Vec<String>)> {
 }
 
 #[test]
+fn android_delivery_waits_for_checks_or_explicit_override() -> Result<()> {
+    let mut job = Job {
+        start: 1,
+        phase: AwaitChecks,
+        cfg: Some(Project {
+            kind: "android_app".into(),
+            android_device: "emulator-5554".into(),
+            active: "In Progress".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(job.finish().is_err());
+    assert!(!job.can_skip_qa());
+    job.step(CheckFailed);
+    assert!(job.finish().is_err());
+    let mut override_job = job.clone();
+    override_job.skip_qa()?;
+    assert_eq!(override_job.phase, Build);
+    assert_eq!(override_job.qa_delivery_status, "In Progress");
+    job.step(Review);
+    job.finish()?;
+    assert_eq!(job.phase, Build);
+    assert_eq!(job.qa_delivery_status, "In Progress");
+    assert!(job.estimate >= 60000);
+    Ok(())
+}
+
+#[test]
 fn agent_role_tests_require_complete_results() {
     let mut p = Project::default();
     p.agent = "claude.exe".into();
     p.agents.qa = false;
     p.agents.review = false;
-    assert_eq!(next_check(&p, CODE), Review);
     p.test_guide = "docs/testing.md".into();
-    assert_eq!(next_check(&p, CODE), Check);
     p.test_guide.clear();
     p.register_role("QA".into());
     p.register_role("Manager".into());
-    assert_eq!(next_check(&p, CODE), Check);
     p.agents.review = true;
-    assert_eq!(next_check(&p, CODE), Audit);
     assert_eq!(next_check(&p, REVIEW), Check);
     assert_eq!(next_check(&p, QA), Review);
     let mut v = json!({"passed":true,"role_results":[
@@ -245,28 +265,33 @@ fn agent_role_tests_require_complete_results() {
     assert!(qa_evidence(&p, &json!({"passed":true})).is_err());
     p.runner = "test.exe".into();
     p.roles.append(&mut p.pending_roles);
-    assert_eq!(next_check(&p, REVIEW), Roles);
+    assert_eq!(next_check(&p, QA), Roles);
 }
 
 fn independent(
     j: &mut Job, p: &Project, dir: &Path, stage: usize, skip: Option<&crate::analysis::QaSkip>,
 ) -> Result<()> {
     let instruction = if stage == REVIEW {
-        "Independently review the changes against the task, including untracked code. Do not edit files. Fail if issues remain or evidence is missing."
+        "Independently review the changes against every original acceptance goal and explicit clarification, including untracked code. Report the outcome and evidence for each goal. Do not edit files. Fail if any goal is unmet or evidence is missing."
     } else {
         QA_SCOPE
+    };
+    let base = if j.work_base.is_empty() {
+        git(dir, &["merge-base", "HEAD", &p.branch])?
+    } else {
+        j.work_base.clone()
     };
     let mut patch = String::new();
     if stage == REVIEW {
         let diff = git(
             dir,
-            &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"],
+            &["diff", "--no-ext-diff", "--no-textconv", &base, "--"],
         )?;
         if diff.len() <= 60000 && safe_context(&diff).is_ok() {
             patch = diff;
         }
     }
-    let input = json!({"patch":patch,"instruction":instruction,"task":j.title,"description":j.desc,"notes":j.note,"analysis":j.report,"branch":p.branch,"changes":git(dir,&["status","--short"])?,"diff":git(dir,&["diff","--stat","HEAD","--"])?,"previous":j.output});
+    let input = json!({"patch":patch,"instruction":instruction,"task":j.title,"description":j.desc,"notes":j.note,"analysis":j.report,"branch":p.branch,"base_commit":base,"changes":git(dir,&["status","--short"])?,"diff":git(dir,&["diff","--stat",&base,"--"])?,"previous":j.output,"answer":j.answer});
     let mut input = input;
     if stage == QA && p.agent_tests() {
         safe_context(&p.test_guide)?;
@@ -280,6 +305,9 @@ fn independent(
         let instruction = input["instruction"].as_str().unwrap_or(QA_SCOPE);
         input["instruction"] = json!(format!("{instruction} The new test APK was installed on device.serial. Use adb with -s and that exact serial for every device command. Open the installed app and exercise the changed flow on this device using fixtures or a test environment. Return device_result with serial, steps and observed. Installation alone is not a pass. Return passed=false if the target screen, role, test data or expected behavior cannot be verified on-device. Do not test on any other device."));
     }
+    if stage == QA {
+        input["instruction"] = json!(format!("{} Identify every acceptance goal from the original task and confirmed clarifications. Report each in goals with its observed result; include unmet and untested goals as passed=false. Overall passed is true only when all original goals are verified.", id(&input["instruction"])));
+    }
     let v = invoke_files(j, p, dir, input, stage, vec![], skip)?;
     let report = id(&v["message"]);
     ensure!(
@@ -292,7 +320,22 @@ fn independent(
         p.agents.profiles[stage].role,
         report
     );
-    if v["passed"] == true {
+    if v["passed"] == true && !matches!(v["failure_kind"].as_str(), Some("blocked" | "defect")) {
+        if stage == QA {
+            let goals = v["goals"].as_array().filter(|goals| !goals.is_empty());
+            let Some(goals) = goals.filter(|goals| goals.iter().all(|goal|
+                goal["passed"] == true && !id(&goal["goal"]).trim().is_empty()
+                    && !id(&goal["evidence"]).trim().is_empty()
+            )) else {
+                j.output.push_str("\nChưa có kết quả đạt kèm bằng chứng cho từng mục tiêu của task.");
+                j.blocked_stage = Some(Check);
+                j.step(Tech);
+                return Ok(());
+            };
+            for goal in goals {
+                j.output += &format!("\n• {} — {}", id(&goal["goal"]), id(&goal["evidence"]));
+            }
+        }
         if stage == QA && p.device_testing() {
             let evidence = &v["device_result"];
             if evidence["serial"].as_str() != Some(p.android_device.trim())
@@ -300,6 +343,7 @@ fn independent(
                 || id(&evidence["observed"]).trim().is_empty()
             {
                 j.output.push_str("\nThiếu thao tác và kết quả kiểm thử trên thiết bị đã cấu hình.");
+                j.blocked_stage = Some(Check);
                 j.step(Tech);
                 return Ok(());
             }
@@ -314,14 +358,20 @@ fn independent(
                 }
                 Err(e) => {
                     j.output += &format!("\n{e}");
-                    j.step(Tech);
+                    j.blocked_stage = Some(Check);
+                    j.step(CheckFailed);
                     return Ok(());
                 }
             }
         }
         j.step(next_check(p, stage));
     } else {
-        j.step(Tech);
+        if v["failure_kind"] == "blocked" {
+            j.blocked_stage = Some(if stage == REVIEW { Audit } else { Check });
+            j.step(Tech);
+        } else {
+            j.step(CheckFailed);
+        }
     }
     Ok(())
 }
@@ -350,6 +400,14 @@ pub(crate) fn run(
                 "Task đã thay đổi, cần phân tích lại"
             );
             let branch = format!("ths/{}-{}", j.id, j.start);
+            if j.work_base.is_empty() {
+                j.work_base = if dir.exists() {
+                    git(&dir, &["merge-base", "HEAD", &p.branch])?
+                } else {
+                    git(Path::new(&p.repo), &["rev-parse", "--verify", &p.branch])?
+                };
+                persist(j)?;
+            }
             if !dir.exists() {
                 git(
                     Path::new(&p.repo),
@@ -359,7 +417,7 @@ pub(crate) fn run(
                         "-b",
                         &branch,
                         dir.to_str().unwrap(),
-                        &p.branch,
+                        &j.work_base,
                     ],
                 )?;
             }
@@ -889,7 +947,9 @@ pub fn handle(
                 .context("Thiếu task")?;
             let j = &mut d.jobs[i];
             ensure!(!j.inactive && rev == j.revision, "Task đã thay đổi");
-            j.error.clear();
+            if !skip_qa {
+                j.error.clear();
+            }
             match (skip_qa, j.phase) {
                 (true, _) => j.skip_qa()?,
                 (false, Ready) => {
@@ -906,7 +966,6 @@ pub fn handle(
                     p.validate()?;
                     if p.android() {
                         ensure!(p.device_testing(), "Chọn thiết bị kiểm thử Android trong cấu hình dự án trước khi thực thi.");
-                        crate::android::check_device(&p)?;
                     }
                     if Path::new(&p.agent).file_stem().and_then(|s| s.to_str()) == Some("claude") {
                         let _ = crate::claude::signed_in(&p.agent, Path::new(&p.repo), false)?;
@@ -947,11 +1006,22 @@ pub fn handle(
                     j.start(p, at)?
                 }
                 (false, Tech) => {
-                    ensure!(!s.trim().is_empty() || !j.answer.is_empty(), "Cần chỉ thị");
+                    let retry = j.blocked_stage.filter(|phase| matches!(phase, Run | Audit | Check));
+                    ensure!(retry.is_some() || !s.trim().is_empty() || !j.answer.is_empty(), "Cần chỉ thị");
                     j.verified_reply = false;
                     j.qa_blocked = false;
-                    j.answer += &format!("\n{s}");
-                    j.step(Run)
+                    if !s.trim().is_empty() {
+                        j.answer += &format!("\n{s}");
+                    }
+                    j.step(retry.unwrap_or(Run))
+                }
+                (false, AwaitChecks) => j.step(Audit),
+                (false, CheckFailed) => {
+                    j.answer = if s.trim().is_empty() {
+                        "Sửa các vấn đề được xác nhận trong báo cáo Review và QA.".into()
+                    } else { s };
+                    j.qa_blocked = false;
+                    j.step(Run);
                 }
                 (false, Review) => j.finish()?,
                 (false, Question) if !s.trim().is_empty() && j.pending.is_empty() => {
@@ -1005,7 +1075,7 @@ pub fn handle(
                     return Err(e);
                 }
                 if d.jobs[i].phase == Review
-                    && d.jobs[i].cfg.as_ref().is_some_and(Project::device_testing)
+                    && d.jobs[i].cfg.as_ref().is_some_and(Project::android)
                 {
                     d.jobs[i].finish()?;
                 }
@@ -1184,7 +1254,7 @@ fn invoke_files(
     j: &mut Job,
     p: &Project,
     dir: &Path,
-    input: V,
+    mut input: V,
     stage: usize,
     blocks: crate::evidence::Blocks,
     skip: Option<&crate::analysis::QaSkip>,
@@ -1249,13 +1319,24 @@ fn invoke_files(
         } else if building {
             json!({"type":"object","properties":{"status":{"type":"string","enum":["built","error"]},"message":{"type":"string"}},"required":["status","message"]})
         } else {
-            json!({"type":"object","properties":{"status":{"type":"string","enum":["tech","business","review"]},"message":{"type":"string"},"developer_checks_passed":{"type":"boolean","description":"Focused developer verification only. Does not include the independent QA stage."},"self_reviewed":{"type":"boolean","description":"The developer inspected the affected code. Does not include independent code review."}},"required":["status","message","developer_checks_passed","self_reviewed"]})
+            json!({"type":"object","properties":{"status":{"type":"string","enum":["tech","business","implemented"]},"message":{"type":"string"}},"required":["status","message"]})
         };
+        if stage == QA {
+            schema["properties"]["goals"] = json!({"type":"array","items":{"type":"object","properties":{
+                "goal":{"type":"string"},"passed":{"type":"boolean"},"evidence":{"type":"string"}
+            },"required":["goal","passed","evidence"]}});
+            schema["required"].as_array_mut().unwrap().push(json!("goals"));
+        }
         if stage == QA && p.device_testing() {
             schema["properties"]["device_result"] = json!({"type":"object","properties":{
                 "serial":{"type":"string"},"steps":{"type":"string"},"observed":{"type":"string"}
             },"required":["serial","steps","observed"]});
             schema["required"].as_array_mut().unwrap().push(json!("device_result"));
+        }
+        if checking {
+            schema["properties"]["failure_kind"] = json!({"type":"string","enum":["none","defect","blocked"]});
+            schema["required"].as_array_mut().unwrap().push(json!("failure_kind"));
+            input["instruction"] = json!(format!("{} If passed, use failure_kind=none. If changes are needed to fix an observed defect, use defect. If missing device, account, permission, test setup or execution evidence prevents verification, use blocked and explain the exact prerequisite. Do not ask the developer to fix missing test infrastructure.", id(&input["instruction"])));
         }
         let rules = if stage == QA {
             QA_SCOPE
@@ -1264,7 +1345,7 @@ fn invoke_files(
         } else if building {
             "Build only. Never edit source or configuration. Return error if the build fails or needs permission."
         } else {
-            "Report tech if tests cannot run. Inspect the repository before asking. Report business only for an unresolved blocking decision. Otherwise implement and verify."
+            "Implement the agreed changes, then report implemented. Review, tests and builds run in later stages after user approval. Report tech if implementation itself is blocked. Inspect the repository before asking. Report business only for an unresolved requirement."
         };
         let decision = if stage == CODE {
             format!("{} {}", crate::analysis::DECISION, crate::analysis::REFERENCE_FLOW)
@@ -1316,9 +1397,9 @@ cat >/dev/null
 case "$*" in
  *"--agent ths-code"*)
    if test -f check-blocked; then
-     echo '{"session_id":"dev","structured_output":{"status":"review","message":"Gradle needs approval","developer_checks_passed":false,"self_reviewed":true}}'
+     echo '{"session_id":"dev","structured_output":{"status":"tech","message":"Cannot edit source"}}'
    else
-     echo '{"session_id":"dev","structured_output":{"status":"review","message":"ok","developer_checks_passed":true,"self_reviewed":true}}'
+     echo '{"session_id":"dev","structured_output":{"status":"implemented","message":"Code complete, tests pending"}}'
    fi;;
  *"--agent ths-review"*) echo '{"session_id":"review","structured_output":{"passed":true,"message":"reviewed"}}';;
  *"--agent ths-qa"*) echo '{"session_id":"qa","structured_output":{"passed":false,"message":"missing test"}}';;
@@ -1344,7 +1425,8 @@ printf '%s' "$*" > flags
     };
     let args = || fs::read_to_string(dir.join("flags")).unwrap();
     agent(&mut j, &p, &dir, vec![])?;
-    assert_eq!(j.phase, Audit);
+    assert_eq!(j.phase, AwaitChecks);
+    j.step(Audit);
     assert!(args().contains("--model sonnet"));
     independent(&mut j, &p, &dir, REVIEW, None)?;
     assert!(
@@ -1355,7 +1437,7 @@ printf '%s' "$*" > flags
     );
     assert_eq!(j.phase, Check);
     independent(&mut j, &p, &dir, QA, None)?;
-    assert_eq!(j.phase, Tech);
+    assert_eq!(j.phase, CheckFailed);
     assert!(j.output.contains("missing test"));
     assert!(j.finish().is_err());
     assert_eq!(j.session, "dev");
@@ -1369,7 +1451,7 @@ printf '%s' "$*" > flags
     j.step(Run);
     agent(&mut j, &p, &dir, vec![])?;
     assert_eq!(j.phase, Tech);
-    assert!(j.output.contains("Gradle needs approval"));
+    assert!(j.output.contains("Cannot edit source"));
     fs::remove_dir_all(dir)?;
     Ok(())
 }

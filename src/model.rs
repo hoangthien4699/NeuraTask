@@ -103,8 +103,10 @@ pub enum Phase {
     Ready,
     Start,
     Run,
+    AwaitChecks,
     Audit,
     Check,
+    CheckFailed,
     Tech,
     Question,
     Wait,
@@ -128,6 +130,8 @@ impl Phase {
             Audit => "Agent review",
             Check => "Agent kiểm thử",
             Run => "Đang thực thi",
+            AwaitChecks => "Lập trình xong · Chờ Review và QA",
+            CheckFailed => "Review hoặc QA chưa đạt",
             Tech => "Chờ kỹ thuật",
             Question => "Duyệt câu hỏi",
             Wait => "Chờ tester",
@@ -148,6 +152,8 @@ pub struct Job {
     pub task_tester: String,
     pub passed: Vec<String>,
     pub qa_blocked: bool,
+    pub blocked_stage: Option<Phase>,
+    pub work_base: String,
     pub qa_delivery_status: String,
     pub verified_reply: bool,
     pub session: String,
@@ -218,6 +224,9 @@ impl Job {
     }
 
     pub fn step(&mut self, p: Phase) {
+        if p != Tech {
+            self.blocked_stage = None;
+        }
         self.phase = p;
         if p != Ready {
             self.analysis_already_implemented = false;
@@ -239,13 +248,19 @@ impl Job {
     pub fn finish(&mut self) -> Result<()> {
         ensure!(self.phase == Review, "Chưa được duyệt");
         let p = self.cfg.as_ref().unwrap();
+        if p.device_testing() {
+            self.qa_delivery_status = self.workflow.testing_status().unwrap_or(&p.active).to_owned();
+            ensure!(!self.qa_delivery_status.is_empty(), "Thiếu trạng thái ClickUp của task");
+        }
         self.estimate = now().saturating_sub(self.start).max(60000);
         self.step(if p.android() { Build } else { Close });
         Ok(())
     }
     pub fn can_skip_qa(&self) -> bool {
         !self.inactive && self.start > 0
-            && (self.phase == Check || (self.phase == Tech && self.qa_blocked))
+            && (matches!(self.phase, Check | CheckFailed)
+                || self.phase == Tech && (self.qa_blocked || self.blocked_stage == Some(Audit))
+                || matches!(self.phase, Audit | Roles) && !self.error.is_empty())
             && self.cfg.as_ref().is_some_and(Project::android)
     }
 
@@ -258,7 +273,7 @@ impl Job {
         self.passed.clear();
         self.error.clear();
         self.estimate = now().saturating_sub(self.start).max(60000);
-        self.log.push("Người dùng bỏ qua QA bằng agent. Chưa xác nhận kết quả QA.".into());
+        self.log.push("Người dùng xác nhận build và gửi APK khi Review hoặc QA chưa đạt.".into());
         self.step(Build);
         Ok(())
     }

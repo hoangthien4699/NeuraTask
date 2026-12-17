@@ -60,9 +60,13 @@ fn windows_frames(a: &App) -> Subscription<Msg> {
     use iced::futures::stream;
     use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 
-    if !a.motion || (!a.focused && a.pet.floating.is_none()) {
+    if !a.motion || (!a.focused && a.pet.floating.is_none() && !a.benchmark_scroll) {
         return Subscription::none();
     }
+
+    let drawer_sliding = a.pet.expanded
+        && a.drawer_opened.elapsed() < Duration::from_millis(220);
+    let frame_rate = if a.pet.floating.is_some() || drawer_sliding { 60 } else { 30 };
 
     // Request millisecond timer resolution only while an animation is active.
     struct FrameClock(bool);
@@ -74,17 +78,17 @@ fn windows_frames(a: &App) -> Subscription<Msg> {
         }
     }
 
-    let frames = stream::unfold(None, |clock| async move {
+    let frames = stream::unfold(None, move |clock| async move {
         let (guard, mut interval) = clock.unwrap_or_else(|| {
             let guard = FrameClock(unsafe { timeBeginPeriod(1) } == 0);
-            let mut interval = tokio::time::interval(Duration::from_nanos(1_000_000_000 / 60));
+            let mut interval = tokio::time::interval(Duration::from_nanos(1_000_000_000 / frame_rate));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             (guard, interval)
         });
         interval.tick().await;
         Some((Msg::Frame, Some((guard, interval))))
     });
-    Subscription::run_with_id(std::any::TypeId::of::<FrameClock>(), frames)
+    Subscription::run_with_id((std::any::TypeId::of::<FrameClock>(), frame_rate), frames)
 }
 
 fn tick(a: &App) -> Subscription<Msg> {
@@ -171,6 +175,7 @@ fn tick(a: &App) -> Subscription<Msg> {
     ])
 }
 fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
+    let benchmark_scroll_frame = a.benchmark_scroll && matches!(msg, Msg::Frame);
     if matches!(msg, Msg::CheckDevice) {
         let project = a.form.clone();
         if !project.device_testing()
@@ -502,7 +507,7 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
             panic!("Native terminal check failed: {}", a.status)
         }
     }
-    if a.benchmark && a.epoch.elapsed() >= Duration::from_secs(9) {
+    if a.benchmark && a.epoch.elapsed() >= a.benchmark_duration {
         eprintln!(
             "NeuraTask UI check: {} pet draws in {:.2}s",
             bot::FRAMES.load(std::sync::atomic::Ordering::Relaxed),
@@ -514,6 +519,14 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
             a.active_time.as_secs_f64()
         );
         return iced::exit();
+    }
+    if benchmark_scroll_frame {
+        let cycle = a.active_ticks % 160;
+        let y = (80 - (cycle as i32 - 80).abs()) as f32 * 32.;
+        return scrollable::scroll_to(
+            scrollable::Id::new("task-list"),
+            scrollable::AbsoluteOffset { x: 0., y },
+        );
     }
     if project_changed {
         return iced::Task::batch(["details", "task-list"].map(|id| {
@@ -566,6 +579,8 @@ struct App {
     events: mpsc::Receiver<analysis::Activity>,
     focused: bool,
     benchmark: bool,
+    benchmark_scroll: bool,
+    benchmark_duration: Duration,
     setup: bool,
     connecting: bool,
     motion: bool,
@@ -693,9 +708,27 @@ fn init() -> (App, iced::Task<Msg>) {
         a.busy = false;
         return (a, iced::Task::none());
     }
-    if std::env::args().any(|v| v == "--ui-benchmark") {
+    let benchmark_scroll = std::env::args().any(|v| v == "--ui-benchmark-scroll");
+    if benchmark_scroll || std::env::args().any(|v| v == "--ui-benchmark") {
         let mut a = empty(mpsc::channel().0, mpsc::channel().1);
         a.benchmark = true;
+        a.benchmark_scroll = benchmark_scroll;
+        if benchmark_scroll {
+            a.benchmark_duration = Duration::from_secs(
+                std::env::var("NEURATASK_SCROLL_BENCHMARK_SECONDS").ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(30).clamp(5, 600),
+            );
+            a.data.jobs = (1..=240).map(|index| Job {
+                id: format!("sample{index:03}"),
+                list: "benchmark".into(),
+                name: "Dự án mẫu".into(),
+                title: format!("Task {index:03} · Kiểm tra danh sách khi cuộn liên tục"),
+                remote: "In Progress".into(),
+                ..Default::default()
+            }).collect();
+            a.selected = a.data.jobs[0].id.clone();
+        }
         a.busy = false;
         a.status = "Kiểm tra chuyển động • dữ liệu tạm".into();
         bot::MEASURE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -795,6 +828,8 @@ fn empty(tx: mpsc::Sender<Action>, rx: mpsc::Receiver<(Data, String, bool)>) -> 
         events: mpsc::channel().1,
         focused: true,
         benchmark: false,
+        benchmark_scroll: false,
+        benchmark_duration: Duration::from_secs(9),
         setup: false,
         connecting: false,
         motion: true,
@@ -932,7 +967,6 @@ enum Msg {
     AgentPreset,
     AgentPick(usize),
     AgentEdit(usize, bool, String),
-    AgentCheck(usize, bool),
     Advanced,
     Option(String, usize, String),
     Accounts,
@@ -953,7 +987,7 @@ fn field(p: &mut Project, i: usize) -> &mut String {
 fn animate(a: &mut App, now: Instant) {
     let elapsed = now.saturating_duration_since(a.last_frame);
     a.last_frame = now;
-    if a.motion && (a.focused || a.pet.floating.is_some()) {
+    if a.motion && (a.focused || a.pet.floating.is_some() || a.benchmark_scroll) {
         if a.benchmark {
             a.active_time += elapsed;
             a.active_ticks += 1;
@@ -1346,15 +1380,6 @@ fn update(a: &mut App, m: Msg) {
                 } else {
                     p.role = value;
                     p.custom = None;
-                }
-            }
-        }
-        Msg::AgentCheck(i, v) => {
-            if let Some(draft) = &mut a.editing_agents {
-                if i == agents::REVIEW {
-                    draft.review = v;
-                } else {
-                    draft.qa = v;
                 }
             }
         }
@@ -1799,6 +1824,8 @@ fn task_matches(a: &App, j: &Job, name: &str, q: &str) -> bool {
                         | Review
                         | Start
                         | Run
+                        | AwaitChecks
+                        | CheckFailed
                         | Audit
                         | Check
                         | Build
@@ -1816,8 +1843,8 @@ fn task_step(job: &Job) -> usize {
         Link => 0,
         Analyze | Info | Ready | Question | Wait if job.start == 0 => 1,
         Build | Upload | Tester | Close | Done => 4,
-        Audit | Check | Roles | Review => 3,
-        Tech if job.qa_blocked => 3,
+        AwaitChecks | Audit | Check | CheckFailed | Roles | Review => 3,
+        Tech if job.qa_blocked || matches!(job.blocked_stage, Some(Audit | Check)) => 3,
         _ => 2,
     }
 }
@@ -2017,7 +2044,7 @@ fn toolbar(a: &App) -> Element<'_, Msg> {
             if terminal { None } else if count > 0 { Some(Msg::Grid(None)) } else { (!a.busy).then_some(Msg::Standalone) })
     ].spacing(3).align_y(iced::Center);
     let mut brand = row![
-        bot::avatar(a.t, cfg!(windows) && a.motion && a.focused, false, cyan(), 30.),
+        bot::avatar(0., false, false, cyan(), 30.),
         text("NeuraTask").font(BOLD).size(16).color(fg())
     ].spacing(7).align_y(iced::Center);
     let workspace = excerpt(&a.data.workspace_name, if a.size.width < 1010. { 13 } else { 24 });
@@ -2324,9 +2351,8 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             ]
             .align_y(iced::Center),
             container(row(agents::STAGES.iter().enumerate().map(|(i, stage)| {
-                let enabled = (i != agents::REVIEW || settings.review) && (i != agents::QA || settings.qa);
                 container(text(format!("{} · {stage}", i + 1)).size(12)
-                    .color(if enabled { cyan() } else { sub() }))
+                    .color(cyan()))
                     .padding([6, 9]).style(style::pill_group).into()
             }))).padding(6).width(Fill).style(style::panel),
             row![
@@ -2343,27 +2369,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             if let Some((name, _)) = &p.custom {
                 roles.push(name.clone());
             }
-            let stage: Element<'_, Msg> = if matches!(i, agents::REVIEW | agents::QA) {
-                checkbox(
-                    agents::STAGES[i],
-                    if i == agents::REVIEW {
-                        settings.review
-                    } else {
-                        settings.qa
-                    },
-                )
-                .on_toggle(move |v| Msg::AgentCheck(i, v))
-                .size(17)
-                .text_size(15)
-                .width(145)
-                .into()
-            } else {
-                text(agents::STAGES[i])
-                    .size(15)
-                    .font(BOLD)
-                    .width(145)
-                    .into()
-            };
+            let stage = text(agents::STAGES[i]).size(15).font(BOLD).width(145);
             rows = rows.push(
                 row![
                     stage,
@@ -2693,7 +2699,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 .on_press(Msg::Accounts),
             );
         }
-        right = right.push(
+        right = right.push(style::glass_depth(
             container(
                 row![
                     head,
@@ -2704,7 +2710,8 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             .padding([9, 16])
             .width(Fill)
             .style(style::assistant),
-        );
+            16., 0.20, 0.40, 5.,
+        ));
         if !a.show_accounts {
             if !connected || a.edit_token {
                 right = right.push(
@@ -2983,7 +2990,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         filters.extend(
             [
                 Link, Analyze, Info, Ready, Start, Run, Audit, Check, Tech, Question, Wait, Roles,
-                Review, Build, Upload, Tester, Close, Done,
+                AwaitChecks, CheckFailed, Review, Build, Upload, Tester, Close, Done,
             ]
             .map(|p| p.label().to_string()),
         );
@@ -3011,6 +3018,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         let mut grouped = std::collections::BTreeMap::<String, (String, Vec<&Job>)>::new();
         for j in &a.data.jobs {
             let key = project_key(j);
+            let in_scope = a.scope_key.is_empty() || key == a.scope_key;
             let group = grouped
                 .entry(key)
                 .or_insert_with(|| (group_title(j, &a.data), vec![]));
@@ -3018,7 +3026,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 continue;
             }
             group.1.push(j);
-            if a.scope_key.is_empty() || project_key(j) == a.scope_key {
+            if in_scope {
                 visible.push(j);
             }
         }
@@ -3029,6 +3037,8 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             format!("Tất cả dự án ({})", groups.len()),
         )];
         let mut titles = HashMap::new();
+        let urgent_before = now().saturating_add(86_400_000);
+        let current_year = chrono::Datelike::year(&chrono::Local::now());
         for (_, (name, _)) in &groups {
             *titles.entry(name.to_lowercase()).or_insert(0) += 1;
         }
@@ -3103,7 +3113,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     || "Tạo —".into(),
                     |time| {
                         use chrono::Datelike;
-                        let format = if time.year() == chrono::Local::now().year() {
+                        let format = if time.year() == current_year {
                             "%d/%m"
                         } else {
                             "%d/%m/%y"
@@ -3111,16 +3121,14 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         format!("Tạo {}", time.format(format))
                     },
                 );
-                let current_time = now();
-                let urgent = j.deadline > 0 && j.deadline <= current_time.saturating_add(86_400_000)
+                let urgent = j.deadline > 0 && j.deadline <= urgent_before
                     && j.phase != Done && !j.inactive;
                 let (card_date, date_color) = local_date(j.deadline).filter(|_| urgent)
                     .map_or((created, sub()), |time| (format!("Hạn {}", time.format("%d/%m")), rose()));
                 let remote_status = text(clickup).size(12).font(style::MEDIUM).color(clickup_color)
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Fill);
                 let current = j.id == a.selected;
-                group = group.push(
-                    button(column![
+                let card = button(column![
                         row![
                             text(&j.id).font(iced::Font::MONOSPACE).size(10).color(sub()),
                             container(text(status_label).size(10).font(style::MEDIUM).color(accent))
@@ -3139,8 +3147,9 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     .padding([8, 8])
                     .width(Fill)
                     .style(style::task_row(current, project_color))
-                    .on_press(Msg::Select(j.id.clone())),
-                );
+                    .on_press(Msg::Select(j.id.clone()));
+                let (opacity, depth) = if current { (0.22, 4.) } else { (0.12, 2.) };
+                group = group.push(style::glass_depth(card, 15., opacity, opacity, depth));
             }
             list = list.push(group);
         }
@@ -3167,9 +3176,6 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 .unwrap_or_else(|| j.note.trim().to_owned());
             let dirty = editable && note != j.note.trim();
             let live = a.activity.as_ref().filter(|run| run.applies_to(j));
-            let running_qa = a.qa_skip.as_ref()
-                .filter(|(id, revision, _)| id == &j.id && *revision == j.revision)
-                .map(|(_, _, control)| control);
             let color = if live.is_some() {
                 steel()
             } else if j.error.is_empty() {
@@ -3258,6 +3264,8 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     Question => "Bạn kiểm tra câu hỏi trước khi gửi nhé.",
                     Tech if j.qa_blocked => "QA cần bạn xem kết quả và chọn cách tiếp tục.",
                     Tech => "Mình cần bạn kiểm tra vướng mắc kỹ thuật.",
+                    AwaitChecks => "Đã lập trình xong. Chưa kiểm thử. Bấm Chạy Review và QA để bắt đầu kiểm tra.",
+                    CheckFailed => "Còn mục tiêu chưa đạt. Xem báo cáo để quyết định sửa tiếp hoặc build APK.",
                     Build => "Kiểm tra cấu hình Android trước khi build.",
                     Upload => "Kiểm tra tệp APK trước khi gửi lên ClickUp.",
                     Tester => "Đã gửi APK. Chờ tester xác nhận hoặc cập nhật yêu cầu trên ClickUp.",
@@ -3419,11 +3427,10 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 right = right.push(if has_error {
                     task_error_panel(a, j, project, claude_failure.as_ref())
                 } else {
-                    container(meta)
+                    style::glass_depth(container(meta)
                         .padding([7, 12])
                         .width(Fill)
-                        .style(style::assistant)
-                        .into()
+                        .style(style::assistant), 16., 0.20, 0.40, 5.)
                 });
             } else if !dirty && a.tab != TaskTab::Notes {
                 bar = bar.push(meta);
@@ -3983,14 +3990,14 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                             "Kết quả thực thi"
                         }))
                         .push(
-                            text(if matches!(j.phase, Question | Tech) {
+                            text(if matches!(j.phase, Question | Tech | CheckFailed) {
                                 j.output.clone()
                             } else {
                                 excerpt(&j.output, 320)
                             })
                             .size(15),
                         );
-                    if !matches!(j.phase, Question | Tech) && j.output.chars().count() > 320 {
+                    if !matches!(j.phase, Question | Tech | CheckFailed) && j.output.chars().count() > 320 {
                         right = right.push(shortcut(
                             "Xem kết quả đầy đủ",
                             Some(Msg::TaskTab(TaskTab::History)),
@@ -4026,11 +4033,13 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                             .size(14),
                     );
                 }
-                if j.phase == Tech || (j.phase == Question && j.pending.is_empty()) {
+                if matches!(j.phase, Tech | CheckFailed) || (j.phase == Question && j.pending.is_empty()) {
                     right = right
                         .push(
                             text(if j.phase == Question {
                                 "Tôi tự trả lời thay tester"
+                            } else if j.blocked_stage.is_some() {
+                                "Thông tin bổ sung nếu cần"
                             } else {
                                 "Chỉ thị của tôi"
                             })
@@ -4044,14 +4053,25 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         );
                     if j.phase == Question {
                         right=right.push(text("Nhập câu trả lời để tiếp tục riêng với Agent. Để trống nếu muốn gửi câu hỏi lên ClickUp.").size(14).color(sub()));
+                    } else if j.blocked_stage.is_some() {
+                        right = right.push(text("Sau khi xử lý điều kiện còn thiếu, bạn có thể chạy lại đúng bước này.").size(14).color(sub()));
                     }
                 }
                 let label = match j.phase {
                     Info => "",
                     Ready if j.already_implemented() => "",
                     Ready => "Thực thi",
-                    Run if !j.session.is_empty() => "Tiếp tục và kiểm tra lại",
-                    Tech => "Xác nhận & tiếp tục",
+                    Run if !j.session.is_empty() => "Tiếp tục lập trình",
+                    AwaitChecks => "Chạy Review và QA",
+                    CheckFailed => "Sửa tiếp",
+                    Tech => match j.blocked_stage {
+                        Some(Audit) => "Thử lại Review",
+                        Some(Check) => "Thử lại QA",
+                        Some(Run) => "Thử lại Lập trình",
+                        _ => "Gửi chỉ thị để sửa tiếp",
+                    },
+                    Audit => "Chạy lại Review",
+                    Check => "Chạy lại QA",
                     Review => {
                         if !j.cfg.as_ref().unwrap().android() {
                             "Hoàn tất"
@@ -4155,17 +4175,16 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     });
                 }
             }
-            if j.can_skip_qa() && (!a.busy || running_qa.is_some()) {
-                let requested = running_qa.is_some_and(|control| control.requested());
+            if j.can_skip_qa() && !a.busy && (j.phase != Check || !j.error.is_empty()) {
+                let confirm = format!("build-unverified/{}", j.id);
                 bar = bar.push(
-                    button(if requested {
-                        "Đang chuyển sang build APK…"
+                    if a.confirm == confirm {
+                        button("Xác nhận build và gửi APK").on_press(Msg::SkipQa(j.id.clone(), j.revision))
                     } else {
-                        "Bỏ qua QA và build APK"
-                    })
+                        button("Build APK khi QA chưa đạt").on_press(Msg::Confirm(confirm))
+                    }
                     .style(style::ghost)
-                    .padding([7, 12])
-                    .on_press_maybe((!requested).then(|| Msg::SkipQa(j.id.clone(), j.revision))),
+                    .padding([7, 12]),
                 );
             }
             if overview && live.is_some() {

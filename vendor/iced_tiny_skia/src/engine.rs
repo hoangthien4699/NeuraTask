@@ -84,74 +84,45 @@ impl Engine {
                 height: quad.bounds.height + shadow.blur_radius * 2.0,
             } * transformation;
 
-            let radii = fill_border_radius
-                .into_iter()
-                .map(|radius| radius * transformation.scale_factor())
-                .collect::<Vec<_>>();
-            let (x, y, width, height) = (
-                shadow_bounds.x as u32,
-                shadow_bounds.y as u32,
-                shadow_bounds.width as u32,
-                shadow_bounds.height as u32,
-            );
-            let half_width = physical_bounds.width / 2.0;
-            let half_height = physical_bounds.height / 2.0;
-
-            let colors = (y..y + height)
-                .flat_map(|y| (x..x + width).map(move |x| (x as f32, y as f32)))
-                .filter_map(|(x, y)| {
-                    tiny_skia::Size::from_wh(half_width, half_height).map(
-                        |size| {
-                            let shadow_distance = rounded_box_sdf(
-                                Vector::new(
-                                    x - physical_bounds.position().x
-                                        - (shadow.offset.x
-                                            * transformation.scale_factor())
-                                        - half_width,
-                                    y - physical_bounds.position().y
-                                        - (shadow.offset.y
-                                            * transformation.scale_factor())
-                                        - half_height,
-                                ),
+            if let Some(tile) = shadow_bounds.intersection(&clip_bounds) {
+                let x = tile.x.floor().max(0.0) as u32;
+                let y = tile.y.floor().max(0.0) as u32;
+                let right = ((tile.x + tile.width).ceil() as u32).min(pixels.width());
+                let bottom = ((tile.y + tile.height).ceil() as u32).min(pixels.height());
+                if let (Some(size), Some(mut pixmap)) = (
+                    tiny_skia::Size::from_wh(physical_bounds.width / 2.0, physical_bounds.height / 2.0),
+                    tiny_skia::Pixmap::new(right.saturating_sub(x), bottom.saturating_sub(y)),
+                ) {
+                    let scale = transformation.scale_factor();
+                    let radii = fill_border_radius.map(|radius| radius * scale);
+                    let blur = shadow.blur_radius * scale;
+                    let center_x = physical_bounds.x + shadow.offset.x * scale + size.width();
+                    let center_y = physical_bounds.y + shadow.offset.y * scale + size.height();
+                    let shadow_color = into_color(shadow.color);
+                    let width = pixmap.width() as usize;
+                    for (row, colors) in (y..bottom).zip(pixmap.pixels_mut().chunks_exact_mut(width)) {
+                        for (column, pixel) in (x..right).zip(colors) {
+                            let distance = rounded_box_sdf(
+                                Vector::new(column as f32 - center_x, row as f32 - center_y),
                                 size,
                                 &radii,
-                            )
-                            .max(0.0);
-                            let shadow_alpha = 1.0
-                                - smoothstep(
-                                    -shadow.blur_radius
-                                        * transformation.scale_factor(),
-                                    shadow.blur_radius
-                                        * transformation.scale_factor(),
-                                    shadow_distance,
-                                );
-
-                            let mut color = into_color(shadow.color);
-                            color.apply_opacity(shadow_alpha);
-
-                            color.to_color_u8().premultiply()
-                        },
-                    )
-                })
-                .collect();
-
-            if let Some(pixmap) = tiny_skia::IntSize::from_wh(width, height)
-                .and_then(|size| {
-                    tiny_skia::Pixmap::from_vec(
-                        bytemuck::cast_vec(colors),
-                        size,
-                    )
-                })
-            {
-                pixels.draw_pixmap(
-                    x as i32,
-                    y as i32,
-                    pixmap.as_ref(),
-                    &tiny_skia::PixmapPaint::default(),
-                    tiny_skia::Transform::default(),
-                    // A shadow can extend beyond both the quad and the area being repainted.
-                    Some(damage_mask),
-                );
+                            ).max(0.0);
+                            let mut color = shadow_color;
+                            color.apply_opacity(if blur > 0.0 {
+                                1.0 - smoothstep(-blur, blur, distance)
+                            } else if distance == 0.0 { 1.0 } else { 0.0 });
+                            *pixel = color.to_color_u8().premultiply();
+                        }
+                    }
+                    pixels.draw_pixmap(
+                        x as i32,
+                        y as i32,
+                        pixmap.as_ref(),
+                        &tiny_skia::PixmapPaint::default(),
+                        tiny_skia::Transform::default(),
+                        Some(damage_mask),
+                    );
+                }
             }
         }
 

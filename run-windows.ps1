@@ -8,7 +8,7 @@ if (Test-Path "$tools\cargo\bin\cargo.exe") {
     $env:Path = "$tools\cargo\bin;$tools\mingw64\bin;$env:Path"
 }
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
-cargo build --locked
+cargo build --locked --features gpu,iced/web-colors
 if ($LASTEXITCODE) { throw 'Cargo build failed' }
 $bin = Join-Path $PSScriptRoot 'target\debug'
 $hostLine = (rustc -vV | Select-String '^host:').Line
