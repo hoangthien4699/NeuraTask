@@ -376,10 +376,6 @@ pub fn chrome(_: &Theme) -> container::Style {
     container::Style::default().background(mode(rail_color(), iced::color!(0x121c2b)).scale_alpha(0.56)).color(fg())
 }
 
-pub fn action_footer(theme: &Theme) -> container::Style {
-    container::Style { border: border(glass_edge(), 999.), ..panel(theme) }
-}
-
 pub fn pill_group(_: &Theme) -> container::Style {
     container::Style {
         background: Some(mode(soft().scale_alpha(0.54), iced::color!(0x0f1826).scale_alpha(0.58)).into()),

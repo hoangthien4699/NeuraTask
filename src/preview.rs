@@ -900,7 +900,7 @@ fn export_windows_pet() {
     let mut gif = gif::Encoder::new(file, 306, 188, &[]).unwrap();
     gif.set_repeat(gif::Repeat::Infinite).unwrap();
     for i in 0..100 {
-        let pet = container(bot::floating(i as f32 / 25., true, false, cyan()))
+        let pet = container(bot::floating(i as f32 / 25., true, false, cyan(), 94.))
             .center(Fill)
             .style(|_| container::Style {
                 background: Some(iced::color!(0xeaf7ff).into()),

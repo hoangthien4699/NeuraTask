@@ -21,7 +21,7 @@ Bản macOS 0.13.0 được đóng gói ở chế độ release, ưu tiên GPU q
 Chạy `cargo run --release --features gpu -- --ui-benchmark` để đo số lần dựng biểu tượng trong 9 giây trên cửa sổ riêng không truy cập SQLite hay ClickUp. Phép đo này không đếm số khung được màn hình vật lý hiển thị.
 
 
-Mèo máy THS chớp mắt, vẫy đuôi, nhìn theo con trỏ trong cửa sổ và từ từ nhìn về giữa khi con trỏ rời cửa sổ. Bấm vào mèo để thấy mèo cười khi bật chuyển động. Xanh dương báo sẵn sàng, xanh lá báo hoàn tất, vàng báo cần thao tác, tím báo chờ phản hồi hoặc kiểm tra. Nút **Tắt chuyển động** trên thanh trên cùng dừng hoạt ảnh và ghi nhớ lựa chọn khi mở lại ứng dụng.
+Mèo máy THS chớp mắt, vẫy tay, nhìn theo con trỏ trong cửa sổ và từ từ nhìn về giữa khi con trỏ rời cửa sổ. Bấm vào mèo để thấy mèo cười khi bật chuyển động. Xanh dương báo sẵn sàng, xanh lá báo hoàn tất, vàng báo cần thao tác, tím báo chờ phản hồi hoặc kiểm tra. Nút **Tắt chuyển động** trên thanh trên cùng dừng hoạt ảnh và ghi nhớ lựa chọn khi mở lại ứng dụng.
 
 Bản vá cục bộ trong vendor/iced_tiny_skia áp dụng cùng một phép biến đổi cho vùng cắt và đường vẽ Canvas trên màn hình 1× và Retina. Tệp docs/NeuraTask.gif được xuất từ mã vẽ của ứng dụng bằng cargo test export_bot -- --ignored.
 

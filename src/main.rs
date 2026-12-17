@@ -2036,11 +2036,13 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         .padding(16)
         .into())
     } else { None };
-    let go = |s: &'static str, act| {
+    let task_action_button = |s: &'static str| {
         button(text(s).font(style::MEDIUM).size(13))
             .style(style::main_button)
             .padding([8, 13])
-            .on_press_maybe((!a.busy).then_some(Msg::Go(act)))
+    };
+    let go = |s: &'static str, act| {
+        task_action_button(s).on_press_maybe((!a.busy).then_some(Msg::Go(act)))
     };
     let footer = row![
         container(Space::new(7, 7)).style(|_| container::Style {
@@ -3895,7 +3897,10 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     _ => "Tiếp tục bước đang dở",
                 };
                 if j.phase == Link && !dirty {
-                    bar = bar.push(button("Liên kết dự án").on_press(Msg::Edit(j.list.clone())))
+                    bar = bar.push(
+                        task_action_button("Liên kết dự án")
+                            .on_press(Msg::Edit(j.list.clone())),
+                    );
                 }
                 if matches!(j.phase, Build | Review | Upload) {
                     if let Some(cfg) = j.cfg.as_ref().filter(|p| p.android()) {
@@ -4057,8 +4062,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         .height(Fill))
                         .height(Fill).clip(true)
                 )
-                .push(container(container(bar.wrap()).padding([5, 8]).style(style::action_footer))
-                    .width(Fill).align_right(Fill).padding(iced::Padding::new(0.).top(5.).bottom(3.)))
+                .push(container(bar.wrap()).width(Fill).align_right(Fill).padding([8, 8]))
                 .spacing(10)
         )
         .width(Fill)

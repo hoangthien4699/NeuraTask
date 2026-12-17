@@ -567,7 +567,10 @@ pub fn compact(a: &App) -> Element<'_, Msg> {
             .into()
     };
     body = body.push(row![pet, controls].spacing(4).align_y(iced::Center));
-    container(body).width(Fill).align_bottom(Fill).into()
+    let panel = container(body).width(Fill).align_bottom(Fill);
+    #[cfg(windows)]
+    let panel = panel.style(style::drawer);
+    panel.into()
 }
 
 #[cfg(target_os = "macos")]

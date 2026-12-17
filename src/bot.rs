@@ -317,24 +317,6 @@ impl canvas::Program<Msg> for Bot {
                 4. * t.sin() + energy * (10. * hover + 4.),
             ));
             f.rotate(0.065 * energy * (t - 0.3).sin());
-            // Flexible tail and status light.
-            let wag = (3. * t - 0.5).sin() * energy;
-            let tip = P::new(83. + 6. * t.cos() + 14. * wag, 32. + 9. * t.sin() - 24. * wag);
-            let tail = Path::new(|p| {
-                p.move_to(P::new(22., 62.));
-                p.bezier_curve_to(P::new(48., 87.), P::new(78. + 24. * wag, 75. - 12. * wag), tip)
-            });
-            f.stroke(
-                &tail,
-                Stroke::default().with_color(c(0x0878ad)).with_width(9.),
-            );
-            f.stroke(
-                &tail,
-                Stroke::default().with_color(c(0x34c9f4)).with_width(5.),
-            );
-            dot(&mut f, tip.x, tip.y, 10., white);
-            dot(&mut f, tip.x, tip.y, 7., glow);
-            dot(&mut f, tip.x - 2., tip.y - 2., 2., white);
             for s in [-1., 1.] {
                 f.with_save(|f| {
                     f.translate(Vector::new(25. * s, 74. + s * (2. * t.sin() + 6. * energy * (2. * t - 0.6).sin())));

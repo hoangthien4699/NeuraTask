@@ -51,8 +51,9 @@ impl Engine {
             return;
         }
 
-        let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-            .then_some(clip_mask as &_);
+        let damage_mask = &*clip_mask;
+        let clip_mask =
+            (!physical_bounds.is_within(&clip_bounds)).then_some(damage_mask);
 
         let transform = into_transform(transformation);
 
@@ -148,7 +149,8 @@ impl Engine {
                     pixmap.as_ref(),
                     &tiny_skia::PixmapPaint::default(),
                     tiny_skia::Transform::default(),
-                    None,
+                    // A shadow can extend beyond both the quad and the area being repainted.
+                    Some(damage_mask),
                 );
             }
         }
