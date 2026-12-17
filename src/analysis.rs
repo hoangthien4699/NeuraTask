@@ -15,6 +15,26 @@ pub struct Activity {
     pub files: usize,
     pub matches: usize,
     pub detail: String,
+    pub execution: Option<(Phase, u64)>,
+    pub qa_skip: Option<(u64, std::sync::Arc<QaSkip>)>,
+}
+
+#[derive(Debug, Default)]
+pub struct QaSkip(std::sync::atomic::AtomicU8);
+
+impl QaSkip {
+    pub fn request(&self) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let _ = self.0.compare_exchange(0, 1, AcqRel, Acquire);
+    }
+
+    pub fn requested(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == 1
+    }
+
+    pub fn finish(&self) -> bool {
+        self.0.swap(2, std::sync::atomic::Ordering::AcqRel) == 1
+    }
 }
 // The sequential worker also handles automatic scans during ClickUp sync.
 // Publish small, transient events, never copies of source or credentials.
@@ -38,6 +58,21 @@ impl Activity {
             files: 0,
             matches: 0,
             detail: String::new(),
+            execution: None,
+            qa_skip: None,
+        }
+    }
+    pub fn for_execution(job: &Job, phase: &'static str) -> Self {
+        let mut activity = Self::new(&job.id);
+        activity.phase = phase;
+        activity.execution = Some((job.phase, job.revision));
+        activity
+    }
+
+    pub fn applies_to(&self, job: &Job) -> bool {
+        self.id == job.id && match self.execution {
+            Some((phase, revision)) => job.phase == phase && job.revision == revision,
+            None => job.start == 0,
         }
     }
     pub fn send(&self) {

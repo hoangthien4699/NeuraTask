@@ -238,6 +238,8 @@ fn preview() {
         matches: 0,
         detail: "Architect · Opus · Chỉ đọc dự án".into(),
         stage: "Đã gửi yêu cầu · Đang chờ Claude CLI".into(),
+        execution: None,
+        qa_skip: None,
     });
     a.busy = true;
     render(&a, "progress", 840, 600);
@@ -247,6 +249,7 @@ fn preview() {
     live.phase = "Lập trình";
     live.stage = "Claude · Lập trình".into();
     live.detail = "Developer".into();
+    live.execution = Some((Run, a.data.jobs[0].revision));
     let old = a.data.jobs[0].clone();
     a.data.jobs[0].phase = Run;
     a.data.jobs[0].start = 1;
@@ -400,6 +403,26 @@ fn click_test_content(content: Element<'_, Msg>, size: iced::Size, x: f32, y: f3
     );
     messages
 }
+#[test]
+fn clickup_link_uses_the_selected_task() {
+    let mut a = empty(mpsc::channel().0, mpsc::channel().1);
+    a.busy = false;
+    a.data.team = "123".into();
+    for id in ["abc123", "def456"] {
+        a.data.jobs.push(Job {
+            id: id.into(),
+            title: "Kiểm tra liên kết".into(),
+            phase: Analyze,
+            ..Default::default()
+        });
+        update(&mut a, Msg::Select(id.into()));
+        let messages = click_test_content(view(&a), a.size, 995., 80.);
+        assert!(matches!(messages.as_slice(), [Msg::OpenClickUp(task)] if task == id));
+    }
+    assert_eq!(clickup_task_url("abc123").as_deref(), Some("https://app.clickup.com/t/abc123"));
+    assert!(clickup_task_url("../abc123").is_none());
+}
+
 #[test]
 fn onboarding_clicks() {
     let mut a = empty(mpsc::channel().0, mpsc::channel().1);
@@ -1075,6 +1098,47 @@ fn analysis_notifications_and_quick_run() {
     worker.send((data, "Đang phân tích".into(), false)).unwrap();
     poll_background(&mut a);
     assert_eq!(results(&a), 0);
+}
+
+#[test]
+fn task_progress_follows_the_worker_handoff_to_review_and_qa() {
+    let (worker, states) = mpsc::channel();
+    let (events, progress) = mpsc::channel();
+    let mut app = empty(mpsc::channel().0, states);
+    app.events = progress;
+    app.benchmark = true;
+    let mut job = Job { id: "stage".into(), start: 1, phase: Run, ..Default::default() };
+    app.data.jobs.push(job.clone());
+
+    let coding = analysis::Activity::for_execution(&job, agents::STAGES[agents::CODE]);
+    events.send(coding.clone()).unwrap();
+    poll_background(&mut app);
+    assert_eq!(task_step(&app.data.jobs[0]), 2);
+    assert!(app.activity.as_ref().unwrap().applies_to(&app.data.jobs[0]));
+
+    job.step(Audit);
+    worker.send((Data { jobs: vec![job.clone()], ..Default::default() }, String::new(), true)).unwrap();
+    events.send(coding).unwrap();
+    poll_background(&mut app);
+    assert_eq!(task_step(&app.data.jobs[0]), 3);
+    assert!(!app.activity.as_ref().unwrap().applies_to(&app.data.jobs[0]));
+
+    job.step(Check);
+    let mut qa = analysis::Activity::for_execution(&job, agents::STAGES[agents::QA]);
+    qa.stage = "Đang build APK dùng cho QA".into();
+    events.send(qa.clone()).unwrap();
+    worker.send((Data { jobs: vec![job.clone()], ..Default::default() }, String::new(), true)).unwrap();
+    poll_background(&mut app);
+    assert_eq!(task_step(&app.data.jobs[0]), 3);
+    assert!(app.activity.as_ref().unwrap().applies_to(&app.data.jobs[0]));
+
+    job.step(Tech);
+    job.qa_blocked = true;
+    assert_eq!(task_step(&job), 3);
+    assert!(!qa.applies_to(&job));
+    job.step(Build);
+    assert_eq!(task_step(&job), 4);
+    assert!(!qa.applies_to(&job));
 }
 
 #[test]

@@ -147,6 +147,8 @@ pub struct Job {
     pub workflow: Workflow,
     pub task_tester: String,
     pub passed: Vec<String>,
+    pub qa_blocked: bool,
+    pub qa_delivery_status: String,
     pub verified_reply: bool,
     pub session: String,
     // Transient completion marker. Loading saved jobs must not replay notifications.
@@ -239,6 +241,25 @@ impl Job {
         let p = self.cfg.as_ref().unwrap();
         self.estimate = now().saturating_sub(self.start).max(60000);
         self.step(if p.android() { Build } else { Close });
+        Ok(())
+    }
+    pub fn can_skip_qa(&self) -> bool {
+        !self.inactive && self.start > 0
+            && (self.phase == Check || (self.phase == Tech && self.qa_blocked))
+            && self.cfg.as_ref().is_some_and(Project::android)
+    }
+
+    pub fn skip_qa(&mut self) -> Result<()> {
+        ensure!(self.can_skip_qa(), "Task không ở bước QA Android");
+        let p = self.cfg.as_ref().unwrap();
+        self.qa_delivery_status = self.workflow.testing_status().unwrap_or(&p.active).to_owned();
+        ensure!(!self.qa_delivery_status.is_empty(), "Thiếu trạng thái ClickUp của task");
+        self.qa_blocked = false;
+        self.passed.clear();
+        self.error.clear();
+        self.estimate = now().saturating_sub(self.start).max(60000);
+        self.log.push("Người dùng bỏ qua QA bằng agent. Chưa xác nhận kết quả QA.".into());
+        self.step(Build);
         Ok(())
     }
     fn finish_analysis(&mut self, ready: bool) {
@@ -462,6 +483,23 @@ impl std::fmt::Display for Workspace {
 pub struct Workflow {
     pub active: Vec<String>,
     pub done: Vec<String>,
+}
+impl Workflow {
+    pub(crate) fn testing_status(&self) -> Option<&str> {
+        [
+            &["testing", "qa", "đang kiểm thử"][..],
+            &["ready for qa", "ready for testing", "chờ kiểm thử"],
+            &["in review"],
+        ]
+        .into_iter()
+        .find_map(|aliases| {
+            let mut matches = self.active.iter().filter(|status| {
+                aliases.contains(&status.trim().to_lowercase().as_str())
+            });
+            let status = matches.next()?;
+            matches.next().is_none().then_some(status.as_str())
+        })
+    }
 }
 #[derive(Default, Clone, Debug)]
 pub struct TaskOptions {

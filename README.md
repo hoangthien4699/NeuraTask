@@ -141,6 +141,8 @@ Khi bạn bật **Tự thực thi task đã phân tích rõ**, lần đồng b�
 
 Agent build bản đầu trong worktree và NeuraTask cài bản đó lên thiết bị đã chọn. QA báo thao tác và kết quả quan sát trên thiết bị. Khi QA đạt, Agent build một APK mới để gửi tester. Sau khi ClickUp xác nhận tệp, task chuyển sang **Chờ tester kiểm tra APK**. Khi tester đóng task trên ClickUp, NeuraTask ghi nhận hoàn tất. Nếu task ở trạng thái đang làm và có mô tả mới, NeuraTask chờ chỉ thị hoặc tiếp tục tự động theo tùy chọn dự án. Vòng sửa tiếp tục trên cùng worktree.
 
+Chọn **Bỏ qua QA và build APK** để gửi bản cho tester khi bạn muốn bỏ qua QA bằng Agent. NeuraTask dừng phiên Agent QA đang chạy. Nếu APK kiểm thử đang build hoặc đang cài lên thiết bị, app chờ thao tác đó kết thúc. Nhật ký ghi nhận việc bỏ qua QA. Sau khi xác nhận APK trên ClickUp, app cập nhật EST theo thời gian thực hiện và chuyển sang trạng thái kiểm thử của List nếu xác định được. List thiếu trạng thái kiểm thử phù hợp sẽ dùng trạng thái đang làm. Task tiếp tục chờ tester xác nhận.
+
 CLI tùy chỉnh nhận `action=build_apk`, `apk_dir`, `id`, `purpose`, `instruction` và trả `status` cùng `message`. Kết quả QA trên thiết bị cần có thêm `device_result` với `serial`, `steps` và `observed`. NeuraTask kiểm tra APK mới, AndroidManifest.xml và SHA-256 trước khi gửi.
 
 ## Tài khoản và kiểm thử theo vai trò

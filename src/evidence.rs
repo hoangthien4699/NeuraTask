@@ -236,6 +236,17 @@ pub fn execute(
     blocks: Blocks,
     live: Option<&crate::analysis::Activity>,
 ) -> Result<V> {
+    execute_controlled(cmd, input, blocks, live, None)
+}
+
+pub fn execute_controlled(
+    cmd: &mut Command,
+    input: V,
+    blocks: Blocks,
+    live: Option<&crate::analysis::Activity>,
+    skip: Option<&crate::analysis::QaSkip>,
+) -> Result<V> {
+    ensure!(!skip.is_some_and(crate::analysis::QaSkip::requested), "Đã bỏ qua QA");
     let stream = !blocks.is_empty() || live.is_some();
     let mut payload = if !blocks.is_empty() {
         cmd.args([
@@ -260,6 +271,11 @@ pub fn execute(
     if stream {
         payload.push(b'\n');
     }
+    #[cfg(unix)]
+    if skip.is_some() {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -281,7 +297,7 @@ pub fn execute(
         })
     });
     let mut stdout = child.stdout.take().unwrap();
-    let received = (|| -> Result<V> {
+    let read_output = || -> Result<V> {
         if !stream {
             return serde_json::from_reader(stdout).context("CLI chưa trả đúng JSON");
         }
@@ -302,14 +318,32 @@ pub fn execute(
             }
         }
         result.context("Claude CLI chưa trả kết quả")
-    })();
-    let status = child.wait()?;
+    };
+    let (received, status) = if let Some(skip) = skip {
+        std::thread::scope(|scope| {
+            let wait = scope.spawn(move || loop {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+                if skip.requested() {
+                    stop_qa_process(&mut child)?;
+                    return child.wait();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            });
+            (read_output(), wait.join().unwrap())
+        })
+    } else {
+        (read_output(), child.wait())
+    };
+    let status = status?;
     let written = writer
         .join()
         .map_err(|_| anyhow::anyhow!("Lỗi gửi dữ liệu"))?;
     let diagnostic = diagnostic
         .and_then(|reader| reader.join().ok())
         .unwrap_or_default();
+    ensure!(!skip.is_some_and(crate::analysis::QaSkip::requested), "Đã bỏ qua QA");
     if !status.success() || received.as_ref().is_ok_and(|v| v["is_error"] == true) {
         if let Some(activity) = live {
             let failure = crate::claude::Failure::from_response(
@@ -326,9 +360,52 @@ pub fn execute(
     Ok(result)
 }
 
+fn stop_qa_process(child: &mut std::process::Child) -> io::Result<()> {
+    #[cfg(unix)]
+    let stopped = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .stderr(Stdio::null())
+        .status().is_ok_and(|status| status.success());
+    #[cfg(windows)]
+    let stopped = {
+        use std::os::windows::process::CommandExt;
+        Command::new("taskkill.exe")
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .creation_flags(0x08000000)
+            .stdout(Stdio::null()).stderr(Stdio::null())
+            .status().is_ok_and(|status| status.success())
+    };
+    #[cfg(not(any(unix, windows)))]
+    let stopped = false;
+    if stopped || child.try_wait()?.is_some() {
+        Ok(())
+    } else {
+        child.kill()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn skipping_qa_stops_the_child_and_its_subprocess() {
+        let skip = crate::analysis::QaSkip::default();
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(250));
+                skip.request();
+            });
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 8 & wait"]);
+            let error = execute_controlled(&mut cmd, json!({}), vec![], None, Some(&skip))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Đã bỏ qua QA");
+        });
+        assert!(skip.finish());
+        assert!(start.elapsed() < Duration::from_secs(5), "QA subprocess was still running");
+    }
     #[test]
     fn mixed_sources_no_duplicate_or_secret() {
         let mut j = Job::default();

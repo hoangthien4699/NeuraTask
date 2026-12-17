@@ -230,7 +230,9 @@ impl Api {
             return;
         }
         let desc = id(&task["description"]);
-        if !job.inactive && job.remote.eq_ignore_ascii_case(&project.active)
+        if !job.inactive && (job.remote.eq_ignore_ascii_case(&project.active)
+            || job.workflow.testing_status().is_some_and(|status| job.remote.eq_ignore_ascii_case(status))
+            || !job.qa_delivery_status.is_empty() && job.remote.eq_ignore_ascii_case(&job.qa_delivery_status))
             && !desc.trim().is_empty() && hash(&desc) != hash(&job.desc)
             && matches_project(task, &job.list)
         {
@@ -238,6 +240,7 @@ impl Api {
             job.answer = format!("Mô tả ClickUp cập nhật sau khi tester nhận APK:\n{}", job.desc);
             job.digest.clear();
             job.uploaded.clear();
+            job.qa_delivery_status.clear();
             job.passed.clear();
             job.error.clear();
             job.verified_reply = true;
@@ -565,7 +568,10 @@ impl Api {
             format!("ths-{}-{}-{}.apk", j.id, j.start, j.digest)
         };
         let r = self.remote(j)?;
-        if j.cfg.as_ref().is_some_and(Project::device_testing) {
+        if !j.qa_delivery_status.is_empty() && !j.uploaded.is_empty() {
+            return self.finish_skipped_upload(j, &r);
+        }
+        if j.cfg.as_ref().is_some_and(Project::device_testing) || !j.qa_delivery_status.is_empty() {
             ensure!(!matches!(r["status"]["type"].as_str(), Some("closed" | "done"))
                 && hash(&id(&r["description"])) == hash(&j.desc)
                 && matches_project(&r, &j.list),
@@ -602,7 +608,39 @@ impl Api {
         }
         ensure!(!j.uploaded.is_empty(), "Thiếu ID tệp");
         j.pending.clear();
+        if !j.qa_delivery_status.is_empty() {
+            persist(j)?;
+            return self.finish_skipped_upload(j, &self.remote(j)?);
+        }
         j.step(if j.cfg.as_ref().is_some_and(Project::device_testing) { Tester } else { Close });
+        Ok(())
+    }
+
+    fn finish_skipped_upload(&self, j: &mut Job, remote: &V) -> Result<()> {
+        ensure!(matches_project(remote, &j.list), "Task đã chuyển dự án trên ClickUp");
+        ensure!(remote["attachments"].as_array().is_some_and(|rows|
+            rows.iter().any(|row| id(&row["id"]) == j.uploaded)),
+            "ClickUp chưa xác nhận tệp APK đã gửi");
+        if matches!(remote["status"]["type"].as_str(), Some("closed" | "done")) {
+            Self::apply_task_status(j, remote);
+            j.step(Done);
+            return Ok(());
+        }
+        ensure!(hash(&id(&remote["description"])) == hash(&j.desc),
+            "Mô tả task đã đổi trước khi cập nhật trạng thái và EST");
+        let confirmed = |task: &V| {
+            id(&task["status"]["status"]).eq_ignore_ascii_case(&j.qa_delivery_status)
+                && id(&task["time_estimate"]) == j.estimate.to_string()
+        };
+        let result = if confirmed(remote) {
+            remote.clone()
+        } else {
+            self.write(j, json!({"status":j.qa_delivery_status,"time_estimate":j.estimate}))?
+        };
+        ensure!(confirmed(&result), "ClickUp chưa xác nhận trạng thái hoặc EST");
+        Self::apply_task_status(j, &result);
+        j.original_estimate = j.estimate;
+        j.step(Tester);
         Ok(())
     }
 }
@@ -728,7 +766,9 @@ impl Api {
                 j.step(Wait)
             } else {
                 j.uploaded = found;
-                j.step(if j.cfg.as_ref().is_some_and(Project::device_testing) { Tester } else { Close })
+                if j.qa_delivery_status.is_empty() {
+                    j.step(if j.cfg.as_ref().is_some_and(Project::device_testing) { Tester } else { Close });
+                }
             }
         } else {
             j.log
@@ -792,6 +832,10 @@ mod simulations {
                     assert!(
                         payload.get("due_date").is_none() && payload.get("due_date_time").is_none()
                     );
+                    if expected == "PUT /task/skipqa" {
+                        assert_eq!(payload["status"], "Testing");
+                        assert!(payload["time_estimate"].as_u64().unwrap() >= 60_000);
+                    }
                 }
                 if v.is_null() {
                     continue;
@@ -801,6 +845,60 @@ mod simulations {
             }
         });
         (api, handle)
+    }
+    #[test]
+    fn skipped_qa_upload_resumes_status_and_estimate_without_resending_apk() -> Result<()> {
+        let mut job = Job {
+            id: "skipqa".into(), list: "123".into(), desc: "Fix cart".into(),
+            start: now().saturating_sub(70_000), phase: Check, deadline: 91,
+            workflow: Workflow { active: vec!["in progress".into(), "Testing".into()], done: vec!["Closed".into()] },
+            cfg: Some(Project { apk_dir: "apk".into(), active: "in progress".into(),
+                done: "Closed".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        job.skip_qa()?;
+        assert_eq!(job.phase, Build);
+        assert_eq!(job.qa_delivery_status, "Testing");
+        assert!(job.log.iter().any(|line| line.contains("bỏ qua QA")));
+        assert!(job.skip_qa().is_err());
+        let dir = work(&job);
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("fixture.apk");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&file)?);
+        archive.start_file("AndroidManifest.xml", zip::write::SimpleFileOptions::default())?;
+        archive.write_all(b"fixture manifest")?;
+        archive.finish()?;
+        job.digest = apk_digest(&file)?;
+        job.step(Upload);
+        let task = json!({"list":{"id":"123"},"description":"Fix cart",
+            "status":{"status":"in progress","type":"custom"},"attachments":[]});
+        let confirmed = json!({"list":{"id":"123"},"description":"Fix cart",
+            "status":{"status":"Testing","type":"custom"},"attachments":[{"id":"apk-1"}],
+            "time_estimate":job.estimate});
+        let (api, server) = fake(vec![
+            ("GET /task/skipqa", task.clone()),
+            ("POST /task/skipqa/attachment", json!({"id":"apk-1"})),
+            ("GET /task/skipqa", json!({"list":{"id":"123"},"description":"Fix cart",
+                "status":{"type":"custom","status":"in progress"},"attachments":[{"id":"apk-1"}]})),
+            ("PUT /task/skipqa", json!({"status":{"status":"Testing"}})),
+            ("GET /task/skipqa", confirmed.clone()),
+        ]);
+        let mut persisted = None;
+        assert!(api.upload(&mut job, &file, &mut |j| { persisted = Some(j.clone()); Ok(()) }).is_err());
+        let mut job = persisted.unwrap();
+        assert_eq!(job.phase, Upload);
+        assert_eq!(job.uploaded, "apk-1");
+        api.upload(&mut job, &file, &mut |_| panic!("APK was already uploaded"))?;
+        assert_eq!((job.phase, job.remote.as_str(), job.deadline), (Tester, "Testing", 91));
+        assert_eq!(job.original_estimate, job.estimate);
+        let mut feedback = confirmed;
+        feedback["description"] = json!("Tester reports a bug");
+        Api::tester_update(&mut job, &feedback);
+        assert_eq!(job.phase, Tech);
+        assert!(job.verified_reply && job.qa_delivery_status.is_empty());
+        server.join().unwrap();
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
     #[test]
     fn ask_from_analysis_does_not_send_notes_or_start_work() {
