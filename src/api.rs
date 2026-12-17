@@ -145,11 +145,14 @@ impl Api {
                 let title_changed = j.title != id(&t["name"]);
                 j.title = id(&t["name"]);
                 Self::apply_task_status(j, t);
+                Self::tester_update(j, t);
+                let mut recheck_reply = false;
                 if j.start == 0 && !j.inquiry.thread.is_empty() && j.inquiry.reply.is_empty() {
                     if let Ok(r) = self.get(&format!("comment/{}/reply", j.inquiry.thread)) {
                         if let Some(answer) = reply(&r, &j.inquiry.tester, &d.me) {
                             if safe_context(&answer).is_ok() {
                                 j.inquiry.reply = answer;
+                                recheck_reply = d.projects.iter().any(|p| p.id == j.list && p.android_auto);
                                 j.revision += 1;
                                 if j.phase == Ready {
                                     j.step(Info);
@@ -173,7 +176,7 @@ impl Api {
                     j.desc = desc;
                     j.keys = candidates;
                     j.name = id(&t["list"]["name"]);
-                    if changed || j.phase == Link && j.error.is_empty() {
+                    if changed || recheck_reply || j.phase == Link && j.error.is_empty() {
                         if let Err(e) = resolve_with(j, &d.projects, Some(self)) {
                             j.error = e.to_string()
                         }
@@ -212,6 +215,34 @@ impl Api {
             job.remote_color = color;
         }
         job.remote = status;
+    }
+
+    fn tester_update(job: &mut Job, task: &V) {
+        if job.phase != Tester || !job.pending.is_empty() || job.uploaded.is_empty() {
+            return;
+        }
+        let Some(project) = job.cfg.as_ref() else { return };
+        let status_type = task["status"]["type"].as_str();
+        if matches!(status_type, Some("closed" | "done"))
+            || job.remote.eq_ignore_ascii_case(&project.done)
+        {
+            job.step(Done);
+            return;
+        }
+        let desc = id(&task["description"]);
+        if !job.inactive && job.remote.eq_ignore_ascii_case(&project.active)
+            && !desc.trim().is_empty() && hash(&desc) != hash(&job.desc)
+            && matches_project(task, &job.list)
+        {
+            job.desc = desc;
+            job.answer = format!("Mô tả ClickUp cập nhật sau khi tester nhận APK:\n{}", job.desc);
+            job.digest.clear();
+            job.uploaded.clear();
+            job.passed.clear();
+            job.error.clear();
+            job.verified_reply = true;
+            job.step(Tech);
+        }
     }
 
     pub fn watch_tasks(&self, previous: &Data) -> Result<Data> {
@@ -260,7 +291,9 @@ impl Api {
                 job.clickup_listed = Some(true);
                 job.inactive = false;
                 job.deadline = id(&task["due_date"]).parse().unwrap_or_default();
-                job.desc = id(&task["description"]);
+                if job.start == 0 || job.phase == Tester {
+                    job.desc = id(&task["description"]);
+                }
                 job.keys = keys(task);
             }
             if tasks.len() < 100 || r["last_page"] == true {
@@ -303,6 +336,11 @@ impl Api {
                     {
                         if let Some(task) = task {
                             Self::apply_task_status(j, &task);
+                            if matches!(task["status"]["type"].as_str(), Some("closed" | "done"))
+                                || j.cfg.as_ref().is_some_and(|p| j.remote.eq_ignore_ascii_case(&p.done))
+                            {
+                                Self::tester_update(j, &task);
+                            }
                             let updated = id(&task["date_updated"]);
                             if !updated.is_empty() {
                                 j.updated = updated;
@@ -312,7 +350,7 @@ impl Api {
                     }
                 }
             }
-            j.inactive = !matches!(j.phase, Done | Close);
+            j.inactive = !matches!(j.phase, Done | Close | Tester);
         }
     }
     fn omitted_task(&self, task_id: &str, timeout: std::time::Duration) -> Result<Option<V>> {
@@ -527,6 +565,12 @@ impl Api {
             format!("ths-{}-{}-{}.apk", j.id, j.start, j.digest)
         };
         let r = self.remote(j)?;
+        if j.cfg.as_ref().is_some_and(Project::device_testing) {
+            ensure!(!matches!(r["status"]["type"].as_str(), Some("closed" | "done"))
+                && hash(&id(&r["description"])) == hash(&j.desc)
+                && matches_project(&r, &j.list),
+                "Task đã đổi hoặc đã đóng trong lúc kiểm thử. Hãy kiểm tra trước khi gửi APK.");
+        }
         let existing = r["attachments"]
             .as_array()
             .ok_or(anyhow::anyhow!("Không xác minh được tệp đính kèm"))?
@@ -558,7 +602,7 @@ impl Api {
         }
         ensure!(!j.uploaded.is_empty(), "Thiếu ID tệp");
         j.pending.clear();
-        j.step(Close);
+        j.step(if j.cfg.as_ref().is_some_and(Project::device_testing) { Tester } else { Close });
         Ok(())
     }
 }
@@ -684,7 +728,7 @@ impl Api {
                 j.step(Wait)
             } else {
                 j.uploaded = found;
-                j.step(Close)
+                j.step(if j.cfg.as_ref().is_some_and(Project::device_testing) { Tester } else { Close })
             }
         } else {
             j.log
@@ -1269,3 +1313,34 @@ fn per_task_workflow_and_tester() {
         })
         .is_err());
 }
+    #[test]
+    fn android_tester_feedback_waits_for_new_scope_and_uses_remote_completion() {
+        let mut job = Job {
+            phase: Tester,
+            start: 10,
+            list: "123".into(),
+            desc: "Original".into(),
+            uploaded: "apk-1".into(),
+            remote: "in progress".into(),
+            cfg: Some(Project {
+                active: "in progress".into(),
+                done: "complete".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut task = json!({"list":{"id":"123"},"description":"Original","status":{"type":"custom"}});
+        Api::tester_update(&mut job, &task);
+        assert_eq!(job.phase, Tester);
+        task["description"] = json!("Video button freezes");
+        Api::tester_update(&mut job, &task);
+        assert_eq!(job.phase, Tech);
+        assert!(job.verified_reply && job.uploaded.is_empty());
+        assert!(job.answer.contains("Video button freezes"));
+        assert_eq!(job.start, 10);
+        job.phase = Tester;
+        job.uploaded = "apk-2".into();
+        task["status"]["type"] = json!("closed");
+        Api::tester_update(&mut job, &task);
+        assert_eq!(job.phase, Done);
+    }

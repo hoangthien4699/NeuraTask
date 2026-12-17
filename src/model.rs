@@ -28,6 +28,9 @@ pub struct Project {
     pub runner: String,
     pub runner_hash: String,
     pub auto_reply: bool,
+    pub android_auto: bool,
+    pub android_device: String,
+    pub adb_path: String,
     pub kind: String,
     pub ai: bool,
     pub id: String,
@@ -109,6 +112,7 @@ pub enum Phase {
     Review,
     Build,
     Upload,
+    Tester,
     Close,
     Done,
 }
@@ -131,6 +135,7 @@ impl Phase {
             Review => "Chờ kiểm tra",
             Build => "Build APK",
             Upload => "Gửi APK",
+            Tester => "Chờ tester kiểm tra APK",
             Close => "Đang đóng",
             Done => "Đã xong",
         }

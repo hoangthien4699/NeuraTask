@@ -866,6 +866,7 @@ enum Msg {
     Kind(String),
     Ai(bool),
     AutoReply(bool),
+    AndroidAuto(bool),
     ProjectFilter(String),
     Confirm(String),
     Agents,
@@ -885,6 +886,8 @@ fn field(p: &mut Project, i: usize) -> &mut String {
         4 => &mut p.agent,
         9 => &mut p.apk_dir,
         19 => &mut p.test_guide,
+        20 => &mut p.android_device,
+        21 => &mut p.adb_path,
         _ => &mut p.runner,
     }
 }
@@ -1355,6 +1358,7 @@ fn update(a: &mut App, m: Msg) {
             a.form.kind = k
         }
         Msg::AutoReply(v) => a.form.auto_reply = v,
+        Msg::AndroidAuto(v) => a.form.android_auto = v,
         Msg::Ai(b) => a.form.ai = b,
         Msg::ProjectFilter(f) => a.project_filter = f,
         Msg::Confirm(x) => a.confirm = x,
@@ -2745,13 +2749,28 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     .align_y(iced::Center),
                 );
                 right = right.push(
-                    checkbox("Build và gửi APK lên ClickUp khi duyệt xong", p.android())
+                    checkbox("Dự án Android có build và gửi APK", p.android())
                         .on_toggle(|v| Msg::Kind(if v { "android_app" } else { "other" }.into())),
                 );
                 if p.android() {
                     right=right.push(text("Thư mục đầu ra APK").font(BOLD).size(15))
                         .push(row![text_input("app/build/outputs/apk/debug",&p.apk_dir).on_input(|v|Msg::Set(9,v)).padding(9).style(style::field),button("Chọn thư mục").padding(9).style(style::ghost).on_press(Msg::Pick(9))].spacing(8).align_y(iced::Center))
                         .push(text("Agent tự chọn lệnh build. NeuraTask chỉ gửi khi tìm thấy đúng một APK mới trong thư mục này hoặc thư mục con.").size(14).color(sub()));
+                    right = right.push(
+                        column![
+                            text("Thiết bị kiểm thử Android").font(BOLD).size(15),
+                            text_input("Mã ADB từ adb devices (ví dụ emulator-5554)", &p.android_device)
+                                .on_input(|s| Msg::Set(20, s)).padding(9).style(style::field),
+                            text_input("Đường dẫn adb nếu ngoài PATH và Android SDK", &p.adb_path)
+                                .on_input(|s| Msg::Set(21, s)).padding(9).style(style::field),
+                            button("Kiểm tra kết nối thiết bị").style(style::ghost).padding([7, 12])
+                                .on_press_maybe((!a.busy && p.device_testing())
+                                    .then(|| Msg::Go(Action::CheckDevice(p.clone())))),
+                            text("Có thiết bị thì Agent cài bản test trước. QA đạt mới build APK gửi tester.").size(14).color(sub()),
+                            checkbox("Tự thực thi task đã phân tích rõ và tiếp tục khi tester yêu cầu sửa", p.android_auto)
+                                .on_toggle(Msg::AndroidAuto)
+                        ].spacing(6)
+                    );
                 }
                 right = right.push(
                     row![
@@ -2836,7 +2855,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         filters.extend(
             [
                 Link, Analyze, Info, Ready, Start, Run, Audit, Check, Tech, Question, Wait, Roles,
-                Review, Build, Upload, Close, Done,
+                Review, Build, Upload, Tester, Close, Done,
             ]
             .map(|p| p.label().to_string()),
         );
@@ -3089,6 +3108,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     Tech => "Mình cần bạn kiểm tra vướng mắc kỹ thuật.",
                     Build => "Kiểm tra cấu hình Android trước khi build.",
                     Upload => "Kiểm tra tệp APK trước khi gửi lên ClickUp.",
+                    Tester => "Đã gửi APK. Chờ tester xác nhận hoặc cập nhật yêu cầu trên ClickUp.",
                     _ => "Bạn có thể xem tiến độ trong Nhật ký.",
                 }
             };
@@ -3181,7 +3201,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             let current_step = match j.phase {
                 Link => 0,
                 Analyze | Info | Ready | Question | Wait if j.start == 0 => 1,
-                Build | Upload | Close | Done => 4,
+                Build | Upload | Tester | Close | Done => 4,
                 Audit | Check | Roles | Review => 3,
                 _ => 2,
             };
@@ -3893,7 +3913,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     }
                     Question if !draft.trim().is_empty() => "Trả lời Agent và tiếp tục",
                     Question => "Gửi câu hỏi lên ClickUp",
-                    Link | Analyze | Wait | Done => "",
+                    Link | Analyze | Wait | Tester | Done => "",
                     _ => "Tiếp tục bước đang dở",
                 };
                 if j.phase == Link && !dirty {

@@ -53,7 +53,11 @@ impl Watch {
                 match result {
                     Ok(snapshot) => {
                         let changes = pet.sync(&previous, &snapshot);
-                        self.needs_import |= changes > 0;
+                        self.needs_import |= changes > 0 || snapshot.jobs.iter().any(|observed| {
+                            data.jobs.iter().any(|job| job.id == observed.id
+                                && job.phase == Tester && observed.clickup_listed == Some(true)
+                                && job.desc != observed.desc && observed.phase == Tester)
+                        });
                         if self.trace {
                             let received = now();
                             eprintln!("watch received_ms={received} changes={changes}");

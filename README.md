@@ -135,11 +135,13 @@ Khi gửi câu hỏi, bot dùng trường người dùng Tester, QA hoặc Ngư�
 
 ## Build APK bằng Agent
 
-Trong **Liên kết dự án → Nâng cao**, bật **Build và gửi APK lên ClickUp khi duyệt xong**. Chọn thư mục đầu ra bên trong kho Git hoặc giữ gợi ý nếu thư mục chưa tồn tại. Ví dụ, Android thường dùng `app/build/outputs/apk/debug` và Flutter dùng `build/app/outputs/flutter-apk`. Với liên kết cũ, bot giữ thư mục cha của tệp APK và bỏ lệnh build đã lưu.
+Trong **Liên kết dự án → Nâng cao**, bật **Dự án Android có build và gửi APK**. Chọn thư mục đầu ra bên trong kho Git. Ví dụ, Android thường dùng `app/build/outputs/apk/debug` và Flutter dùng `build/app/outputs/flutter-apk`. Nhập mã thiết bị từ `adb devices`. Nếu NeuraTask không tìm thấy ADB qua Android SDK hoặc PATH, nhập đường dẫn đầy đủ đến tệp thực thi. Bấm **Kiểm tra kết nối thiết bị** rồi lưu liên kết.
 
-Khi bạn bấm **Build và gửi APK**, Agent chạy trong worktree của task, tự chọn công cụ và biến thể. CLI tùy chỉnh nhận JSON có `action=build_apk`, `apk_dir`, `id`, `instruction` và trả JSON có `status` là `built` hoặc `error` cùng `message`. Cần SDK, quyền chạy công cụ và các phụ thuộc phù hợp trên máy.
+Khi bạn bật **Tự thực thi task đã phân tích rõ**, lần đồng bộ có thể khởi chạy task đủ căn cứ. Nếu phân tích còn thiếu thông tin hoặc workflow ClickUp chưa rõ, task cần xử lý trước khi chạy. Với task “làm giống vai trò khác”, Agent tìm luồng gốc trong mã nguồn và đối chiếu phần dùng lại cùng quyền của vai trò đích.
 
-NeuraTask so sánh tên, thời gian sửa và kích thước các APK trước và sau build. Khi có đúng một tệp mới hoặc thay đổi, bot kiểm tra cấu trúc ZIP, sự hiện diện của AndroidManifest.xml và SHA-256 trước khi gửi. Đây chưa phải kiểm tra chữ ký hay khả năng cài đặt. Nếu có nhiều bản, chọn thư mục hẹp hơn ngay trong task và thử lại. Bot chỉ đóng task khi ClickUp xác nhận tệp đính kèm.
+Agent build bản đầu trong worktree và NeuraTask cài bản đó lên thiết bị đã chọn. QA báo thao tác và kết quả quan sát trên thiết bị. Khi QA đạt, Agent build một APK mới để gửi tester. Sau khi ClickUp xác nhận tệp, task chuyển sang **Chờ tester kiểm tra APK**. Khi tester đóng task trên ClickUp, NeuraTask ghi nhận hoàn tất. Nếu task ở trạng thái đang làm và có mô tả mới, NeuraTask chờ chỉ thị hoặc tiếp tục tự động theo tùy chọn dự án. Vòng sửa tiếp tục trên cùng worktree.
+
+CLI tùy chỉnh nhận `action=build_apk`, `apk_dir`, `id`, `purpose`, `instruction` và trả `status` cùng `message`. Kết quả QA trên thiết bị cần có thêm `device_result` với `serial`, `steps` và `observed`. NeuraTask kiểm tra APK mới, AndroidManifest.xml và SHA-256 trước khi gửi.
 
 ## Tài khoản và kiểm thử theo vai trò
 

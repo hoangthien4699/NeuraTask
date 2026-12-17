@@ -31,6 +31,10 @@ pub fn selected(repo: impl AsRef<Path>, path: &Path) -> Result<String> {
         .to_owned())
 }
 impl Project {
+    pub fn device_testing(&self) -> bool {
+        self.android() && !self.android_device.trim().is_empty()
+    }
+
     pub fn android(&self) -> bool {
         self.kind == "android_app" || !self.apk_dir.is_empty() || !self.apk.is_empty()
     }
@@ -74,7 +78,65 @@ fn folder(root: &Path, name: &str) -> Result<PathBuf> {
 pub fn validate(p: &Project) -> Result<()> {
     if p.android() {
         folder(Path::new(&p.repo), &p.output_folder())?;
+        ensure!(!p.android_auto || (p.ai && p.device_testing()),
+            "Để tự chạy Android, hãy bật phân tích Claude và nhập mã thiết bị ADB.");
+        if p.device_testing() {
+            ensure!(p.android_device.trim().bytes().all(|b|
+                b.is_ascii_alphanumeric() || b"-_.:[]".contains(&b)),
+                "Mã thiết bị ADB không hợp lệ.");
+            let path = Path::new(p.adb_path.trim());
+            ensure!(p.adb_path.trim().is_empty() || (path.is_absolute() && path.is_file()),
+                "Đường dẫn adb phải trỏ đến tệp thực thi trên máy.");
+        }
     }
+    Ok(())
+}
+
+pub fn adb(p: &Project) -> PathBuf {
+    if !p.adb_path.trim().is_empty() {
+        return PathBuf::from(p.adb_path.trim());
+    }
+    for name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(sdk) = std::env::var_os(name) {
+            let file = PathBuf::from(sdk).join("platform-tools")
+                .join(if cfg!(windows) { "adb.exe" } else { "adb" });
+            if file.is_file() { return file; }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let file = PathBuf::from(local).join("Android/Sdk/platform-tools/adb.exe");
+        if file.is_file() {
+            return file;
+        }
+    }
+    PathBuf::from(if cfg!(windows) { "adb.exe" } else { "adb" })
+}
+
+fn device_command(p: &Project, args: &[&std::ffi::OsStr]) -> Result<String> {
+    use std::process::Command;
+    let mut command = Command::new(adb(p));
+    command.args(["-s", p.android_device.trim()]).args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let result = command.output().context("Không mở được ADB. Kiểm tra đường dẫn và Android SDK.")?;
+    ensure!(result.status.success(), "ADB không hoàn thành: {}", String::from_utf8_lossy(&result.stderr).trim());
+    Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
+}
+
+pub fn check_device(p: &Project) -> Result<()> {
+    ensure!(p.device_testing(), "Chưa chọn thiết bị kiểm thử Android.");
+    ensure!(device_command(p, &["get-state".as_ref()])? == "device",
+        "Thiết bị ADB chưa sẵn sàng. Hãy kiểm tra kết nối và bật gỡ lỗi USB.");
+    Ok(())
+}
+
+pub fn install_test(p: &Project, apk: &Path) -> Result<()> {
+    let result = device_command(p, &["install".as_ref(), "-r".as_ref(), apk.as_os_str()])?;
+    ensure!(result.lines().any(|line| line.trim() == "Success"), "ADB chưa xác nhận đã cài bản test.");
     Ok(())
 }
 type Snapshot = BTreeMap<PathBuf, (SystemTime, u64)>;
