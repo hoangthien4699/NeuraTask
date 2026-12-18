@@ -271,6 +271,7 @@ pub struct Job {
     pub verified_delivery_attachment: String,
     pub cleanup_all_attachments: bool,
     pub upload_zip: bool,
+    pub delivery_stem: String,
     pub error: String,
     pub log: Vec<String>,
     pub revision: u64,

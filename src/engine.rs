@@ -653,6 +653,9 @@ pub(crate) fn run(
             let output = p.output_folder();
             let source = pull_requests::snapshot(j).ok();
             let (file, digest) = build_android(j, &p, &dir, true)?;
+            let title = if j.title.trim().is_empty() { &j.desc } else { &j.title };
+            let (file, stem) = crate::android::name_delivery_apk(&dir, &file, title, &j.id, &digest)?;
+            j.delivery_stem = stem;
             j.review_tree = source.filter(|before| pull_requests::snapshot(j).as_ref().is_ok_and(|after| after == before))
                 .unwrap_or_default();
             j.publication = Publication::AwaitingClose;
@@ -687,6 +690,8 @@ pub(crate) fn run(
 }
 
 fn build_android(j: &mut Job, p: &Project, dir: &Path, delivery: bool) -> Result<(String, String)> {
+    crate::android::prepare_gradle_wrapper(dir, Path::new(&p.repo))?;
+    crate::android::prepare_gradle_libraries(dir, Path::new(&p.repo))?;
     let output = p.output_folder();
     let purpose = if delivery { "APK for tester verification" } else { "APK for on-device agent QA" };
     let input = json!({"action":"build_apk","id":j.id,"apk_dir":output,"purpose":purpose,
@@ -827,6 +832,7 @@ pub fn handle(
             let term = crate::terminal::Terminal::open(j)?;
             j.passed.clear();
             j.digest.clear();
+            j.delivery_stem.clear();
             j.verified_reply = false;
             j.error.clear();
             j.answer.push_str("\nAfter interactive chat, preserve user changes. Inspect the worktree, verify the changes against the task and rerun tests and review.");
@@ -870,6 +876,7 @@ pub fn handle(
                 })
                 .context("Không thể build lại khi chưa rõ kết quả gửi")?;
             j.digest.clear();
+            j.delivery_stem.clear();
             j.error.clear();
             j.step(Build);
         }

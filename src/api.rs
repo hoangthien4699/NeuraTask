@@ -278,6 +278,7 @@ impl Api {
             job.review_tree.clear();
             job.publication = Publication::None;
             job.digest.clear();
+            job.delivery_stem.clear();
             job.uploaded.clear();
             job.upload_zip = false;
             job.qa_delivery_status.clear();
@@ -897,7 +898,9 @@ pub fn reply(v: &V, tester: &str, me: &str) -> Option<String> {
 
 
 fn delivery_filename(job: &Job, extension: &str) -> String {
-    if job.digest.is_empty() {
+    if !job.delivery_stem.is_empty() {
+        format!("{}.{extension}", job.delivery_stem)
+    } else if job.digest.is_empty() {
         format!("ths-{}-{}.{extension}", job.id, job.start)
     } else {
         format!("ths-{}-{}-{}.{extension}", job.id, job.start, job.digest)
@@ -1819,7 +1822,9 @@ esac
         j.finish().unwrap();
         run(&mut j, &api, &mut |_| Ok(())).unwrap();
         assert_eq!(j.phase, Upload);
-        assert_eq!(j.cfg.as_ref().unwrap().apk, "bin/debug/mobile-v2.apk");
+        let name = format!("payment-abc-{}.apk", &j.digest[..12]);
+        assert_eq!(j.cfg.as_ref().unwrap().apk, format!("bin/debug/{name}"));
+        assert_eq!(delivery_filename(&j, "zip"), name.replace(".apk", ".zip"));
         let (api, h) = super::simulations::fake(vec![
             ("GET /task/abc", json!({"list":{"id":"123"},"description":"payment","attachments":[]})),
             ("POST /task/abc/attachment", json!({"id":"apk"})),

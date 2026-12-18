@@ -252,6 +252,178 @@ fn scan(root: &Path, name: &str) -> Result<Snapshot> {
     }
     Ok(files)
 }
+pub fn prepare_gradle_wrapper(worktree: &Path, linked_repo: &Path) -> Result<()> {
+    for layout in ["", "android"] {
+        let root = worktree.join(layout);
+        let wrapper = Path::new("gradle/wrapper");
+        let properties = wrapper.join("gradle-wrapper.properties");
+        let jar = wrapper.join("gradle-wrapper.jar");
+        let script = if cfg!(windows) && root.join("gradlew.bat").is_file() {
+            "gradlew.bat"
+        } else {
+            "gradlew"
+        };
+        if !root.join(script).is_file() || !root.join(&properties).is_file() {
+            continue;
+        }
+        let target = root.join(&jar);
+        match target.symlink_metadata() {
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let origin = linked_repo.join(layout);
+        let repo = linked_repo.canonicalize().context("Không mở được repo đã liên kết để lấy Gradle wrapper.")?;
+        let source = origin.join(&jar).canonicalize()
+            .context("Worktree và repo đã liên kết đều thiếu gradle-wrapper.jar. Cần khôi phục wrapper trong repo.")?;
+        ensure!(source.starts_with(&repo) && source.is_file(), "Gradle wrapper nằm ngoài repo đã liên kết.");
+        let worktree_root = worktree.canonicalize()?;
+        let destination = root.join(wrapper).canonicalize()?;
+        ensure!(destination.starts_with(&worktree_root), "Thư mục Gradle wrapper nằm ngoài worktree.");
+        for relative in [&properties, Path::new(script)] {
+            ensure!(fs::read(root.join(relative))? == fs::read(origin.join(relative))?,
+                "Gradle wrapper ở repo đã liên kết khác phiên bản của task. Cần khôi phục JAR tương ứng.");
+        }
+        let ignored = std::process::Command::new("git").current_dir(worktree)
+            .arg("check-ignore").arg("--quiet").arg("--").arg(Path::new(layout).join(&jar)).status()?;
+        ensure!(ignored.success(), "gradle-wrapper.jar chưa được Git bỏ qua. Hãy khôi phục wrapper đúng phiên bản từ repo.");
+        let mut input = fs::File::open(&source)?;
+        let archive = zip::ZipArchive::new(&mut input).context("gradle-wrapper.jar trong repo không hợp lệ.")?;
+        ensure!(archive.index_for_name("org/gradle/wrapper/GradleWrapperMain.class").is_some(),
+            "Tệp JAR thiếu GradleWrapperMain.");
+        drop(archive);
+        let mut copy = tempfile::NamedTempFile::new_in(destination)?;
+        use std::io::{Seek, SeekFrom};
+        input.seek(SeekFrom::Start(0))?;
+        std::io::copy(&mut input, &mut copy)?;
+        if let Err(error) = copy.persist_noclobber(&target) {
+            if error.error.kind() != std::io::ErrorKind::AlreadyExists || !target.is_file() {
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn prepare_gradle_libraries(worktree: &Path, linked_repo: &Path) -> Result<()> {
+    for module in ["app", "android/app"] {
+        let build = ["build.gradle", "build.gradle.kts"].into_iter().map(|file| Path::new(module).join(file))
+            .find(|file| worktree.join(file).is_file() && linked_repo.join(file).is_file());
+        let Some(build) = build else { continue };
+        let declarations = |root: &Path| -> Result<(bool, Vec<String>)> {
+            let script = fs::read_to_string(root.join(&build))?;
+            let mut libs = Vec::new();
+            let mut tree = false;
+            for line in script.lines().map(str::trim).filter(|line| !line.starts_with("//")) {
+                let line = line.split_whitespace().collect::<String>().replace('"', "'");
+                tree |= line.contains("fileTree(dir:'libs',include:['*.jar'])")
+                    || line.contains("fileTree(include:['*.jar'],dir:'libs')");
+                if line.contains("files(") {
+                    libs.extend(line.split('\'').filter_map(|value| {
+                        let name = value.strip_prefix("libs/")?;
+                        (name.ends_with(".jar") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+                            .then(|| name.to_owned())
+                    }));
+                }
+            }
+            Ok((tree, libs))
+        };
+        let (tree, mut libraries) = declarations(worktree)?;
+        if !tree && libraries.is_empty() { continue; }
+        let (linked_tree, declared) = declarations(linked_repo)?;
+        let relative_dir = Path::new(module).join("libs");
+        let src_dir = linked_repo.join(&relative_dir);
+        if tree && linked_tree && src_dir.is_dir() {
+            for item in fs::read_dir(&src_dir)? {
+                let item = item?;
+                if item.file_type()?.is_file() && item.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jar")) {
+                    if let Some(name) = item.file_name().to_str() {
+                        libraries.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        libraries.sort_unstable();
+        libraries.dedup();
+        for name in libraries {
+            let relative = relative_dir.join(&name);
+            let target = worktree.join(&relative);
+            if target.symlink_metadata().is_ok() { continue; }
+            if !(tree && linked_tree || declared.contains(&name)) { continue; }
+            let ignored = std::process::Command::new("git").current_dir(worktree)
+                .args(["check-ignore", "--quiet", "--"]).arg(&relative).status()?;
+            if !ignored.success() { continue; }
+            let common = |dir: &Path| crate::engine::git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+            ensure!(common(worktree)? == common(linked_repo)?, "Worktree không thuộc repo chứa thư viện Gradle.");
+            let source = linked_repo.join(&relative).canonicalize()
+                .with_context(|| format!("Repo đã liên kết thiếu thư viện Gradle {}.", relative.display()))?;
+            ensure!(source.starts_with(linked_repo.canonicalize()?) && source.is_file(),
+                "Thư viện Gradle nằm ngoài repo đã liên kết.");
+            let dir = worktree.join(&relative_dir);
+            let module_root = worktree.join(module).canonicalize()?;
+            let worktree_root = worktree.canonicalize()?;
+            ensure!(module_root.starts_with(&worktree_root), "Module Gradle nằm ngoài worktree.");
+            fs::create_dir_all(&dir)?;
+            let destination = dir.canonicalize()?;
+            ensure!(destination.starts_with(&worktree_root), "Thư mục thư viện Gradle nằm ngoài worktree.");
+            let mut copy = tempfile::NamedTempFile::new_in(destination)?;
+            std::io::copy(&mut fs::File::open(&source)?, &mut copy)?;
+            if let Err(error) = copy.persist_noclobber(&target) {
+                if error.error.kind() != std::io::ErrorKind::AlreadyExists || !target.is_file() {
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn name_delivery_apk(
+    root: &Path, file: &str, title: &str, task_id: &str, digest: &str,
+) -> Result<(String, String)> {
+    use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+
+    let title = title.split_once(" - ").filter(|(prefix, _)| prefix.trim().eq_ignore_ascii_case("android"))
+        .map_or(title, |(_, short)| short);
+    let mut slug = String::new();
+    let mut separator = false;
+    for ch in title.nfkd().filter(|ch| !is_combining_mark(*ch)) {
+        let ch = match ch { 'đ' | 'Đ' => 'd', _ => ch };
+        if ch.is_ascii_alphanumeric() {
+            if separator && !slug.is_empty() {
+                if slug.len() >= 47 { break; }
+                slug.push('-');
+            }
+            slug.push(ch.to_ascii_lowercase());
+            separator = false;
+            if slug.len() == 48 { break; }
+        } else {
+            separator = true;
+        }
+    }
+    let slug = if slug.is_empty() { "apk" } else { &slug };
+    ensure!(!task_id.is_empty() && task_id.bytes().all(|b| b.is_ascii_alphanumeric()), "Mã task không hợp lệ.");
+    ensure!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()), "Thiếu mã kiểm tra APK.");
+    let stem = format!("{slug}-{task_id}-{}", &digest[..12]);
+    let source = Path::new(file);
+    let destination = source.with_file_name(format!("{stem}.apk"));
+    let relative = destination.to_str().context("Tên APK không hợp lệ.")?.to_owned();
+    if source != destination {
+        let source = root.join(source);
+        let destination = root.join(destination);
+        match destination.symlink_metadata() {
+            Ok(metadata) => {
+                ensure!(metadata.is_file() && apk_digest(&destination)? == digest,
+                    "Đã có APK khác dùng cùng tên trong thư mục build.");
+                fs::remove_file(source)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::rename(source, destination)?,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok((relative, stem))
+}
+
 pub fn build(
     root: &Path,
     name: &str,
@@ -292,6 +464,74 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_the_apk_from_the_vietnamese_task_title() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("generic.apk");
+        fs::write(&source, b"PK\x03\x04apk")?;
+        let digest = apk_digest(&source)?;
+        let (file, stem) = name_delivery_apk(root.path(), "generic.apk",
+            "ANDROID - Điều chỉnh nút quay video GS", "z8abc", &digest)?;
+        assert_eq!(stem, format!("dieu-chinh-nut-quay-video-gs-z8abc-{}", &digest[..12]));
+        assert_eq!(file, format!("{stem}.apk"));
+        assert_eq!(apk_digest(&root.path().join(file))?, digest);
+        Ok(())
+    }
+
+    #[test]
+    fn restores_ignored_gradle_libraries_into_the_linked_worktree() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let repo = fixture.path().join("source");
+        let work = fixture.path().join("task");
+        fs::create_dir_all(repo.join("app/libs"))?;
+        fs::write(repo.join(".gitignore"), "*.jar\napp/libs/readme.txt\n")?;
+        fs::write(repo.join("app/build.gradle"), "dependencies {\n implementation fileTree(dir: 'libs', include: ['*.jar'])\n implementation files('libs/detail.jar')\n}\n")?;
+        fs::write(repo.join("app/libs/detail.jar"), b"local fixture")?;
+        fs::write(repo.join("app/libs/readme.txt"), b"not a dependency")?;
+        let git = |args: &[&str]| crate::engine::git(&repo, args);
+        git(&["init", "--quiet"])?;
+        git(&["add", "."])?;
+        git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"])?;
+        git(&["worktree", "add", "--detach", work.to_str().unwrap()])?;
+        prepare_gradle_libraries(&work, &repo)?;
+        assert_eq!(fs::read(work.join("app/libs/detail.jar"))?, b"local fixture");
+        assert!(!work.join("app/libs/readme.txt").exists());
+        assert!(crate::engine::git(&work, &["status", "--porcelain"])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recovers_an_ignored_wrapper_only_for_matching_project_files() -> Result<()> {
+        use std::io::Write;
+        let fixture = tempfile::tempdir()?;
+        let work = fixture.path().join("task");
+        let repo = fixture.path().join("source");
+        let wrapper = Path::new("gradle/wrapper");
+        for dir in [&work, &repo] {
+            fs::create_dir_all(dir.join(wrapper))?;
+            fs::write(dir.join("gradlew"), "fixture script")?;
+            fs::write(dir.join(wrapper).join("gradle-wrapper.properties"), "fixture version")?;
+        }
+        ensure!(std::process::Command::new("git").arg("init").arg("--quiet")
+            .arg(&work).status()?.success(), "Git fixture init failed");
+        fs::write(work.join(".gitignore"), "*.jar\n")?;
+        let jar = wrapper.join("gradle-wrapper.jar");
+        let mut zip = zip::ZipWriter::new(fs::File::create(repo.join(&jar))?);
+        zip.start_file("org/gradle/wrapper/GradleWrapperMain.class", zip::write::SimpleFileOptions::default())?;
+        zip.write_all(b"fixture")?;
+        zip.finish()?;
+        fs::write(work.join(wrapper).join("gradle-wrapper.properties"), "other version")?;
+        assert!(prepare_gradle_wrapper(&work, &repo).is_err());
+        assert!(!work.join(&jar).exists());
+        fs::write(work.join(wrapper).join("gradle-wrapper.properties"), "fixture version")?;
+        prepare_gradle_wrapper(&work, &repo)?;
+        assert_eq!(fs::read(work.join(&jar))?, fs::read(repo.join(&jar))?);
+        prepare_gradle_wrapper(&work, &repo)?;
+        Ok(())
+    }
+
     #[test]
     fn reject_stale_ambiguous_and_invalid_apks() -> Result<()> {
         let root = crate::engine::home().join("apk tests");
