@@ -282,8 +282,27 @@ fn preview() {
     });
     render(&a, "links", 940, 740);
     render(&a, "compact_links", 840, 600);
-    update(&mut a, Msg::Advanced);
+    update(&mut a, Msg::ProjectSection(ProjectSection::Build));
     render(&a, "android", 990, 850);
+    let android_form = a.form.clone();
+    project_type::set(&mut a.form, "backend");
+    update(&mut a, Msg::ProjectSection(ProjectSection::Environment));
+    if let Some(project) = a.data.projects.iter_mut().find(|p| p.id == a.form.id) {
+        project.environments.push(environment::Profile {
+            id: "staging".into(),
+            name: "Staging".into(),
+            host: "127.0.0.1".into(),
+            server_port: "2222".into(),
+            database_host: "127.0.0.1".into(),
+            database_port: "5432".into(),
+            ..Default::default()
+        });
+        project.active_environment = "staging".into();
+    }
+    render(&a, "project-environment", 990, 720);
+    a.form = android_form;
+    update(&mut a, Msg::ProjectSection(ProjectSection::Qa));
+    render(&a, "project-qa", 990, 720);
     update(&mut a, Msg::Accounts);
     render(&a, "roles", 840, 620);
     update(&mut a, Msg::Agents);
@@ -516,10 +535,30 @@ fn task_options_do_not_follow_selection() {
     update(&mut a, Msg::Option("b".into(), 2, "42".into()));
     assert!(a.options["a"].tester.is_empty());
     assert!(a.options["b"].active.is_empty());
-    update(&mut a, Msg::Advanced);
+    update(&mut a, Msg::Set(1, "c:/test-repo".into()));
+    update(&mut a, Msg::ProjectSection(ProjectSection::Build));
+    update(&mut a, Msg::ProjectSection(ProjectSection::Environment));
+    assert_eq!(a.form.repo, "c:/test-repo");
     update(&mut a, Msg::Edit("123".into()));
-    assert!(!a.advanced);
+    assert_eq!(a.project_section, ProjectSection::Overview);
     assert_eq!(a.form.id, "123");
+}
+
+#[test]
+fn repo_selection_detects_android_without_showing_server_settings() -> anyhow::Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    std::fs::create_dir(root.join(".git"))?;
+    std::fs::create_dir(root.join("app"))?;
+    std::fs::write(root.join("app/build.gradle.kts"), r#"plugins { id("com.android.application") }"#)?;
+    let mut project = Project::default();
+    set_project_repo(&mut project, root.display().to_string());
+    assert!(project.android());
+    assert_eq!(project.apk_dir, android::suggested(&project.repo));
+    assert!(!ProjectSection::Environment.available(&project));
+    project_type::set(&mut project, "backend");
+    assert!(ProjectSection::Environment.available(&project));
+    Ok(())
 }
 
 #[test]
@@ -543,8 +582,9 @@ fn project_badges_follow_saved_links() {
         job.keys = vec!["18".into(), "folder:9".into()];
     }
     let choices = link_choices(&data);
-    assert_eq!(choices.len(), 1);
-    assert!(choices[0].linked);
+    assert_eq!(choices.len(), 2);
+    assert!(choices.iter().any(|choice| choice.id == "folder:9" && choice.linked));
+    assert!(choices.iter().any(|choice| choice.id == "18" && !choice.linked));
 }
 
 #[test]

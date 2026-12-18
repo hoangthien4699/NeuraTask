@@ -1,6 +1,9 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod android;
+mod local_delivery;
+mod environment;
+mod project_type;
 mod android_permissions;
 mod bot;
 mod claude;
@@ -186,6 +189,29 @@ fn tick(a: &App) -> Subscription<Msg> {
 }
 fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
     let benchmark_scroll_frame = a.benchmark_scroll && matches!(msg, Msg::Frame);
+    if let Msg::CheckEnvironment(project, id) = msg {
+        let Some(profile) = a.data.projects.iter().find(|item| item.id == project)
+            .and_then(|item| item.environments.iter().find(|profile| profile.id == id))
+        else { return iced::Task::none(); };
+        let key = (project, id);
+        let targets = environment::Targets::from(profile);
+        if a.environment_checks.get(&key).is_some_and(|(saved, result)| saved == &targets && result.is_none()) {
+            return iced::Task::none();
+        }
+        a.environment_checks.insert(key.clone(), (targets.clone(), None));
+        let running = targets.clone();
+        let (sender, receiver) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(environment::check_connections(running));
+        });
+        return iced::Task::perform(receiver, move |result| {
+            let checked = result.unwrap_or_else(|_| environment::ConnectionReport {
+                server: environment::Connection::Failed("Không nhận được kết quả.".into()),
+                database: environment::Connection::Failed("Không nhận được kết quả.".into()),
+            });
+            Msg::EnvironmentChecked(key.clone(), targets.clone(), checked)
+        });
+    }
     if matches!(msg, Msg::CheckDevice | Msg::ConnectDevice) {
         let project = a.form.clone();
         if !project.android()
@@ -405,6 +431,11 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
         a.failure = false;
         return iced::clipboard::write(include_str!("../docs/mau-task-clickup.md").to_owned());
     }
+    if matches!(msg, Msg::CopyQaTemplate) {
+        a.status = "Đã sao chép gợi ý kịch bản QA.".into();
+        a.failure = false;
+        return iced::clipboard::write(include_str!("../docs/mau-kich-ban-qa.md").to_owned());
+    }
     if let Msg::CopyReference(reference) = msg {
         a.status = "Đã sao chép vào clipboard".into();
         return iced::clipboard::write(reference);
@@ -460,6 +491,7 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
             | Msg::Page(_)
             | Msg::Select(_)
             | Msg::TaskTab(_)
+            | Msg::ProjectSection(_)
             | Msg::Edit(_)
             | Msg::Accounts
     );
@@ -580,6 +612,33 @@ enum TaskTab {
     ClickUp,
     History,
 }
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectSection {
+    #[default]
+    Overview,
+    Build,
+    Environment,
+    Qa,
+    Integrations,
+}
+
+impl ProjectSection {
+    const ALL: [Self; 5] = [Self::Overview, Self::Build, Self::Environment, Self::Qa, Self::Integrations];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Tổng quan",
+            Self::Build => "Build & Deploy",
+            Self::Environment => "Môi trường",
+            Self::Qa => "Review & QA",
+            Self::Integrations => "Tích hợp",
+        }
+    }
+
+    fn available(self, project: &Project) -> bool {
+        self != Self::Environment || project.prepares_qa_environment()
+    }
+}
 struct App {
     pet: pet::Pet,
     watch: Option<clickup_watch::Watch>,
@@ -641,9 +700,12 @@ struct App {
     project_filter: String,
     confirm: String,
     editing_agents: Option<agents::Settings>,
-    advanced: bool,
     options: HashMap<String, TaskOptions>,
     show_accounts: bool,
+    project_section: ProjectSection,
+    editing_project_kind: bool,
+    environment_draft: Option<(environment::Profile, environment::DraftSecrets)>,
+    environment_checks: HashMap<(String, String), (environment::Targets, Option<environment::ConnectionReport>)>,
     edit_token: bool,
     bitbucket_token: String,
     other_query: String,
@@ -892,9 +954,12 @@ fn empty(tx: mpsc::Sender<Action>, rx: mpsc::Receiver<(Data, String, bool)>) -> 
         project_filter: "Tất cả".into(),
         confirm: String::new(),
         editing_agents: None,
-        advanced: false,
         options: HashMap::new(),
         show_accounts: false,
+        project_section: ProjectSection::Overview,
+        editing_project_kind: false,
+        environment_draft: None,
+        environment_checks: HashMap::new(),
         edit_token: false,
         bitbucket_token: String::new(),
         other_query: String::new(),
@@ -934,6 +999,7 @@ enum Msg {
     PullRequestOpenFailed,
     ClickUpOpenFailed,
     CopyTemplate,
+    CopyQaTemplate,
     TermList,
     Grid(Option<usize>),
     Standalone,
@@ -984,7 +1050,9 @@ enum Msg {
     Choose(Workspace),
     Account,
     Kind(String),
+    EditProjectKind,
     Ai(bool),
+    QaFromDev(bool),
     AutoReply(bool),
     AndroidAuto(bool),
     CheckDevice,
@@ -1001,23 +1069,52 @@ enum Msg {
     AgentPreset,
     AgentPick(usize),
     AgentEdit(usize, bool, String),
-    Advanced,
     Option(String, usize, String),
     Accounts,
+    ProjectSection(ProjectSection),
+    EditEnvironment(String),
+    EnvironmentField(usize, String),
+    EnvironmentSecret(usize, environment::SecretText),
+    SaveEnvironment,
+    CheckEnvironment(String, String),
+    EnvironmentChecked((String, String), environment::Targets, environment::ConnectionReport),
     EditToken,
     BitbucketToken(String),
     SaveBitbucketToken,
 }
 fn field(p: &mut Project, i: usize) -> &mut String {
     match i {
-        0 => &mut p.id,
         1 => &mut p.repo,
         4 => &mut p.agent,
         9 => &mut p.apk_dir,
         19 => &mut p.test_guide,
         20 => &mut p.android_devices,
         21 => &mut p.adb_path,
+        22 => &mut p.delivery_script,
+        23 => &mut p.local_api_url,
         _ => &mut p.runner,
+    }
+}
+
+fn set_project_repo(project: &mut Project, repo: String) {
+    let repo_changed = project.repo.trim() != repo.trim();
+    if !repo_changed {
+        project.repo = repo;
+        return;
+    }
+    let root = std::path::Path::new(repo.trim());
+    if root.join(".git").exists() {
+        project.repo = repo.trim().to_owned();
+        let detected = project_type::detect(std::path::Path::new(&project.repo));
+        project.apk_dir.clear();
+        project.apk.clear();
+        if let Some(kind) = detected {
+            project_type::set(project, kind);
+        } else {
+            project_type::set(project, "");
+        }
+    } else {
+        project.repo = repo;
     }
 }
 fn animate(a: &mut App, now: Instant) {
@@ -1369,7 +1466,7 @@ fn update(a: &mut App, m: Msg) {
                 a.last_frame = Instant::now();
             }
         }
-        Msg::Tab(_) | Msg::CopyBrief | Msg::CopyTemplate | Msg::CopyReference(_)
+        Msg::Tab(_) | Msg::CopyBrief | Msg::CopyTemplate | Msg::CopyQaTemplate | Msg::CopyReference(_)
         | Msg::OpenClickUp(_) | Msg::OpenPullRequest(_) | Msg::IgnoreLink => {}
         Msg::PullRequestOpenFailed => {
             a.status = "Không mở được PR trong trình duyệt.".into();
@@ -1488,14 +1585,10 @@ fn update(a: &mut App, m: Msg) {
             )
         }
         Msg::Kind(k) => {
-            if k != "android_app" {
-                a.form.apk.clear();
-                a.form.apk_dir.clear()
-            } else if a.form.apk_dir.is_empty() {
-                a.form.apk_dir = android::suggested(&a.form.repo);
-            }
-            a.form.kind = k
+            project_type::set(&mut a.form, &k);
+            a.editing_project_kind = false;
         }
+        Msg::EditProjectKind => a.editing_project_kind = !a.editing_project_kind,
         Msg::AutoReply(v) => a.form.auto_reply = v,
         Msg::AndroidAuto(v) => a.form.android_auto = v,
         Msg::CheckDevice | Msg::ConnectDevice => {}
@@ -1529,6 +1622,7 @@ fn update(a: &mut App, m: Msg) {
             }
         }
         Msg::Ai(b) => a.form.ai = b,
+        Msg::QaFromDev(b) => a.form.qa_from_dev = b,
         Msg::ProjectFilter(f) => a.project_filter = f,
         Msg::Confirm(x) => a.confirm = x,
         Msg::EditToken => {
@@ -1541,10 +1635,6 @@ fn update(a: &mut App, m: Msg) {
                 let token = std::mem::take(&mut a.bitbucket_token);
                 update(a, Msg::Go(Action::BitbucketToken(token.trim().to_owned())));
             }
-        }
-        Msg::Advanced => {
-            a.advanced = !a.advanced;
-            a.bitbucket_token.clear();
         }
         Msg::Option(key, i, v) => {
             let opts = a.options.entry(key).or_default();
@@ -1560,6 +1650,72 @@ fn update(a: &mut App, m: Msg) {
             a.show_accounts = !a.show_accounts;
             a.pass.clear()
         }
+        Msg::ProjectSection(section) => {
+            if a.project_section == section && !a.show_accounts {
+                return;
+            }
+            a.project_section = section;
+            a.show_accounts = false;
+            a.edit_token = false;
+            a.token.clear();
+            a.bitbucket_token.clear();
+            a.pass.clear();
+            a.role.clear();
+            a.username.clear();
+            a.confirm.clear();
+        }
+        Msg::EditEnvironment(id) => {
+            let profile = if id.is_empty() {
+                Some(environment::Profile::default())
+            } else {
+                a.data.projects.iter().find(|project| project.id == a.form.id)
+                    .and_then(|project| project.environments.iter().find(|profile| profile.id == id))
+                    .cloned()
+            };
+            a.environment_draft = profile.map(|profile| (profile, Default::default()));
+            a.confirm.clear();
+        }
+        Msg::EnvironmentField(index, value) => {
+            if let Some((profile, _)) = &mut a.environment_draft {
+                *match index {
+                    0 => &mut profile.name,
+                    1 => &mut profile.host,
+                    2 => &mut profile.user,
+                    3 => &mut profile.database_host,
+                    4 => &mut profile.database,
+                    5 => &mut profile.database_user,
+                    6 => &mut profile.environment,
+                    7 => &mut profile.service,
+                    9 => &mut profile.server_port,
+                    10 => &mut profile.database_port,
+                    _ => &mut profile.health_url,
+                } = value;
+            }
+        }
+        Msg::EnvironmentSecret(index, value) => {
+            if let Some((_, secrets)) = &mut a.environment_draft {
+                *match index {
+                    0 => &mut secrets.server,
+                    1 => &mut secrets.database,
+                    _ => &mut secrets.env,
+                } = value;
+            }
+        }
+        Msg::SaveEnvironment => {
+            if !a.busy {
+                if let Some((profile, secrets)) = a.environment_draft.take() {
+                    update(a, Msg::Go(Action::SaveEnvironment(a.form.id.clone(), profile, secrets)));
+                }
+            }
+        }
+        Msg::CheckEnvironment(_, _) => {}
+        Msg::EnvironmentChecked(key, targets, checked) => {
+            if let Some((pending, result)) = a.environment_checks.get_mut(&key) {
+                if *pending == targets {
+                    *result = Some(checked);
+                }
+            }
+        }
         Msg::Select(k) => {
             a.pending_notice = None;
             a.tab = TaskTab::Overview;
@@ -1568,7 +1724,9 @@ fn update(a: &mut App, m: Msg) {
             a.confirm.clear();
         }
         Msg::Edit(k) => {
-            a.advanced = false;
+            a.project_section = ProjectSection::Overview;
+            a.editing_project_kind = false;
+            a.environment_draft = None;
             a.adb_address.clear();
             a.form = a
                 .data
@@ -1577,6 +1735,11 @@ fn update(a: &mut App, m: Msg) {
                 .find(|p| p.id == k)
                 .cloned()
                 .unwrap_or_else(|| blank(&k));
+            if a.form.kind.is_empty() && !a.form.android() && !a.form.repo.is_empty() {
+                if let Some(kind) = project_type::detect(std::path::Path::new(&a.form.repo)) {
+                    project_type::set(&mut a.form, kind);
+                }
+            }
             a.show_accounts = false;
             if a.form.agent.is_empty() {
                 a.form.agent = default_cli();
@@ -1586,11 +1749,8 @@ fn update(a: &mut App, m: Msg) {
             update(a, Msg::Page(true))
         }
         Msg::Set(i, v) => {
-            if i == 0 {
-                a.pass.clear();
-                a.confirm.clear();
-            }
             match i {
+                1 => set_project_repo(&mut a.form, v),
                 11 => a.query = v,
                 12 => {
                     a.drafts.insert(a.selected.clone(), v);
@@ -1646,12 +1806,10 @@ fn update(a: &mut App, m: Msg) {
                             a.status = e.to_string();
                         }
                     }
+                } else if i == 1 {
+                    set_project_repo(&mut a.form, path.display().to_string());
                 } else {
-                    let default = android::suggested(&a.form.repo);
                     *field(&mut a.form, i) = path.display().to_string();
-                    if i == 1 && a.form.android() && a.form.apk_dir == default {
-                        a.form.apk_dir = android::suggested(&a.form.repo);
-                    }
                 }
             }
         }
@@ -1854,21 +2012,15 @@ fn link_choices(data: &Data) -> Vec<LinkChoice> {
     }
     for j in &data.jobs {
         let list = j.keys.first().unwrap_or(&j.list);
-        if list.is_empty() {
+        if !is_clickup_list_id(list) {
             continue;
         }
-        // A folder or space already mapped to Git should open its saved link.
-        let key = if rows.get(&j.list).is_some_and(|r| r.linked) {
-            &j.list
-        } else {
-            list
-        };
-        let row = rows.entry(key.clone()).or_insert_with(|| LinkChoice {
-            id: key.clone(),
+        let row = rows.entry(list.clone()).or_insert_with(|| LinkChoice {
+            id: list.clone(),
             name: "Danh sách ClickUp".into(),
             linked: false,
         });
-        if key == list && !j.name.trim().is_empty() {
+        if !j.name.trim().is_empty() {
             row.name = j.name.clone();
         }
     }
@@ -1908,6 +2060,7 @@ fn task_matches(a: &App, j: &Job, name: &str, q: &str) -> bool {
                         | Start
                         | Run
                         | AwaitChecks
+                        | AwaitEnvironment
                         | CheckFailed
                         | Audit
                         | Check
@@ -1926,7 +2079,7 @@ fn task_step(job: &Job) -> usize {
         Link => 0,
         Analyze | Info | Ready | Question | Wait if job.start == 0 => 1,
         Build | Upload | Tester | Close | Done => 4,
-        AwaitChecks | Audit | Check | CheckFailed | Roles | Review => 3,
+        AwaitChecks | Audit | AwaitEnvironment | Check | CheckFailed | Roles | Review => 3,
         Tech if job.qa_blocked || matches!(job.blocked_stage, Some(Audit | Check)) => 3,
         _ => 2,
     }
@@ -2017,7 +2170,7 @@ fn task_error_panel<'a>(
     let (title, hint, command) = match failure {
         Some(Failure::Launch) => (
             "Không mở được Claude CLI",
-            "Kiểm tra đường dẫn Claude CLI trong Dự án → Nâng cao.",
+            "Kiểm tra đường dẫn Claude CLI trong Dự án → Review & QA.",
             None,
         ),
         Some(Failure::Auth) => (
@@ -2154,32 +2307,101 @@ fn toolbar(a: &App) -> Element<'_, Msg> {
     .padding([0, 14]).height(52).center_y(52).width(Fill).style(style::chrome).into()
 }
 
-struct DisclosureArrow {
-    expanded: bool,
-    color: iced::Color,
-}
-
-impl canvas::Program<Msg> for DisclosureArrow {
-    type State = ();
-
-    fn draw(&self, _: &(), renderer: &iced::Renderer, _: &Theme,
-        bounds: iced::Rectangle, _: iced::mouse::Cursor) -> Vec<canvas::Geometry> {
-        use iced::Point;
-        let [tip, left, right] = if self.expanded {
-            [Point::new(6., 9.), Point::new(2., 4.), Point::new(10., 4.)]
-        } else {
-            [Point::new(9., 6.), Point::new(4., 2.), Point::new(4., 10.)]
-        };
-        let path = canvas::Path::new(|p| {
-            p.move_to(left);
-            p.line_to(tip);
-            p.line_to(right);
-            p.close();
-        });
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        frame.fill(&path, self.color);
-        vec![frame.into_geometry()]
+fn environment_settings<'a>(a: &'a App, project: &'a Project) -> Element<'a, Msg> {
+    let none = environment::Profile { name: "Không chọn profile".into(), ..Default::default() };
+    let choices = std::iter::once(none.clone()).chain(project.environments.iter().cloned()).collect::<Vec<_>>();
+    let selection = project.environment().cloned().unwrap_or(none);
+    let key = project.id.clone();
+    let mut panel = column![
+        style::title("Môi trường dự án"),
+        text("Profile đã chọn áp dụng cho task mới. Script build hoặc deploy nhận các biến của profile.").size(14).color(sub()),
+        row![
+            pick_list(choices, Some(selection), move |profile| Msg::Go(Action::UseEnvironment(key.clone(), profile.id)))
+                .style(style::select).padding([7, 12]).width(Fill),
+            button("Thêm profile").style(style::ghost).padding([7, 12])
+                .on_press_maybe((!a.busy).then(|| Msg::EditEnvironment(String::new())))
+        ].spacing(8)
+    ].spacing(9);
+    for profile in &project.environments {
+        let targets = environment::Targets::from(profile);
+        let check = a.environment_checks.get(&(project.id.clone(), profile.id.clone()))
+            .filter(|(pending, _)| pending == &targets);
+        let checking = check.is_some_and(|(_, report)| report.is_none());
+        let confirm = format!("delete-environment/{}/{}", project.id, profile.id);
+        let details = [&profile.host, &profile.environment, &profile.service].into_iter()
+            .filter(|value| !value.trim().is_empty()).map(String::as_str).collect::<Vec<_>>().join(" · ");
+        panel = panel.push(row![
+            column![
+                text(&profile.name).font(BOLD),
+                text(details).size(13).color(sub())
+            ].width(Fill),
+            button(if checking { "Đang kiểm tra…" } else { "Kiểm tra kết nối" })
+                .style(style::ghost).padding([5, 9])
+                .on_press_maybe((!checking).then(|| Msg::CheckEnvironment(project.id.clone(), profile.id.clone()))),
+            button("Sửa").style(style::ghost).padding([5, 9])
+                .on_press_maybe((!a.busy).then(|| Msg::EditEnvironment(profile.id.clone()))),
+            if a.confirm == confirm {
+                button("Xác nhận xóa").style(button::danger)
+                    .on_press_maybe((!a.busy).then(|| Msg::Go(Action::DeleteEnvironment(project.id.clone(), profile.id.clone()))))
+            } else {
+                button("Xóa").style(button::text)
+                    .on_press_maybe((!a.busy).then_some(Msg::Confirm(confirm)))
+            }
+        ].spacing(8).align_y(iced::Center));
+        if let Some((_, Some(report))) = check {
+            let line = |name: &str, result: &environment::Connection| {
+                let (message, color) = match result {
+                    environment::Connection::Open(address) => (format!("Kết nối TCP được tới {address}"), cyan()),
+                    environment::Connection::NotConfigured => ("Chưa cấu hình đủ host và cổng.".into(), sub()),
+                    environment::Connection::Failed(error) => (error.clone(), rose()),
+                };
+                text(format!("{name} · {message}")).size(13).color(color)
+            };
+            panel = panel.push(column![
+                line("Server", &report.server),
+                line("DB", &report.database),
+                text("Kiểm tra TCP chưa xác thực tài khoản hoặc quyền truy cập database.").size(12).color(sub()),
+            ].spacing(4));
+        }
     }
+    if let Some((profile, secrets)) = &a.environment_draft {
+        let field = |label: &'static str, value: &'a str, index| {
+            column![text(label).size(13),
+                text_input("", value).padding(8).style(style::field)
+                    .on_input_maybe((!a.busy).then_some(move |input| Msg::EnvironmentField(index, input)))
+            ].spacing(4).width(Fill)
+        };
+        let secret = |label: &'static str, value: &'a str, index| {
+            column![text(label).size(13),
+                text_input("Để trống để giữ giá trị đã lưu", value).secure(true).padding(8).style(style::field)
+                    .on_input_maybe((!a.busy).then_some(move |input| Msg::EnvironmentSecret(index, environment::SecretText(input))))
+            ].spacing(4).width(Fill)
+        };
+        panel = panel.push(column![
+            field("Tên profile", &profile.name, 0),
+            text("Máy chủ").font(BOLD).size(14),
+            row![field("IP hoặc tên máy chủ", &profile.host, 1),
+                field("Cổng server (ví dụ 22)", &profile.server_port, 9)].spacing(8),
+            field("User máy chủ", &profile.user, 2),
+            secret("Mật khẩu máy chủ", &secrets.server.0, 0),
+            text("Database").font(BOLD).size(14),
+            row![field("Máy chủ DB", &profile.database_host, 3),
+                field("Cổng DB (ví dụ 5432)", &profile.database_port, 10),
+                field("Tên database", &profile.database, 4)].spacing(8),
+            row![field("User DB", &profile.database_user, 5),
+                secret("Mật khẩu DB", &secrets.database.0, 1)].spacing(8),
+            text("Cấu hình chạy").font(BOLD).size(14),
+            row![field("Môi trường", &profile.environment, 6),
+                field("Service", &profile.service, 7)].spacing(8),
+            field("URL health check local (tùy chọn)", &profile.health_url, 8),
+            secret("Biến môi trường bổ sung dạng JSON", &secrets.env.0, 2),
+            text(r#"Ví dụ {"NODE_ENV":"test","PORT":"8080"}. Mật khẩu và biến bổ sung lưu trong kho bảo mật của hệ điều hành."#)
+                .size(13).color(sub()),
+            button("Lưu profile").style(style::main_button).padding([7, 12])
+                .on_press_maybe((!a.busy && !profile.name.trim().is_empty()).then_some(Msg::SaveEnvironment)),
+        ].spacing(8));
+    }
+    container(panel).width(Fill).padding(12).style(style::panel).into()
 }
 
 fn view<'a>(a: &'a App) -> Element<'a, Msg> {
@@ -2732,91 +2954,58 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         };
         let p = a.form.clone();
         let current = a.data.projects.iter().find(|x| x.id == p.id);
-        let mut head = column![
-            text(if a.show_accounts {
-                "Kiểm thử"
+        let project_name = choices.iter().find(|item| item.id == p.id)
+            .map(|item| item.name.as_str()).filter(|name| !name.is_empty())
+            .unwrap_or(if p.id.is_empty() { "Liên kết dự án mới" } else { p.id.as_str() });
+        let tabs = row(ProjectSection::ALL.into_iter()
+            .filter(|section| section.available(&p))
+            .map(|section| {
+            let selected = a.project_section == section;
+            button(text(section.label()).size(13).font(style::MEDIUM))
+                .style(style::glass_nav(selected)).padding([7, 10])
+                .on_press(Msg::ProjectSection(section)).into()
+        })).spacing(5).wrap();
+        detail_head = detail_head.push(column![
+            row![
+                text(project_name.to_owned()).size(23).font(BOLD).width(Fill),
+                style::badge(if current.is_some() { "Đã liên kết" } else { "Chưa liên kết" },
+                    if current.is_some() { style::accent(Done) } else { style::amber() }),
+            ].spacing(8).align_y(iced::Center),
+            container(tabs).style(style::pill_group).padding(4),
+        ].spacing(9));
+        if a.project_section == ProjectSection::Environment && p.prepares_qa_environment() {
+            if let Some(saved) = current {
+                right = right.push(environment_settings(a, saved));
             } else {
-                "Workspace ClickUp"
-            })
-            .size(13)
-            .font(BOLD)
-            .color(style::CHROME_ACCENT),
-            text(if a.show_accounts {
-                "Tài khoản test"
-            } else if connected {
-                workspace
-            } else {
-                "Kết nối ClickUp"
-            })
-            .size(25)
-            .font(BOLD)
-            .color(style::CHROME_TEXT)
-        ]
-        .spacing(6)
-        .width(Fill);
-        if connected && !a.show_accounts {
-            head = head.push(
-                button(
-                    text(if a.edit_token {
-                        "Đóng"
-                    } else {
-                        "Đổi token"
-                    })
-                    .size(14)
-                    .color(style::CHROME_ACCENT),
-                )
-                .padding([5, 0])
-                .style(style::header_button(false))
-                .on_press(Msg::EditToken),
-            );
-        }
-        if a.show_accounts {
-            head = head.push(
-                button(
-                    text("Quay lại cấu hình")
-                        .size(14)
-                        .color(style::CHROME_ACCENT),
-                )
-                .padding([5, 0])
-                .style(style::header_button(false))
-                .on_press(Msg::Accounts),
-            );
-        }
-        right = right.push(style::glass_depth(
-            container(
-                row![
-                    head,
-                    bot::avatar(a.t, a.motion && a.focused, a.busy, cyan(), 72.)
-                ]
-                .align_y(iced::Center),
-            )
-            .padding([9, 16])
-            .width(Fill)
-            .style(style::assistant),
-            16., 0.20, 0.40, 5.,
-        ));
-        if !a.show_accounts {
-            if !connected || a.edit_token {
-                right = right.push(
-                    row![
-                        credentials(a),
-                        button(if connected {
-                            "Cập nhật token"
-                        } else {
-                            "Kết nối"
-                        })
-                        .padding([10, 12])
-                        .style(style::main_button)
-                        .on_press_maybe(can_connect(a).then_some(Msg::Connect))
-                    ]
-                    .align_y(iced::Center)
-                    .spacing(10),
-                );
+                right = right.push(style::title("Môi trường dự án"))
+                    .push(text("Lưu liên kết trong Tổng quan để thêm profile máy chủ và DB.").size(14).color(sub()))
+                    .push(button("Về Tổng quan").style(style::ghost)
+                        .on_press(Msg::ProjectSection(ProjectSection::Overview)));
             }
         }
-        if connected && a.advanced && !a.show_accounts {
+        if a.project_section == ProjectSection::Integrations
+            || !connected && a.project_section == ProjectSection::Overview
+        {
+            right = right.push(row![
+                style::title("Workspace ClickUp"),
+                horizontal_space(),
+                text(workspace).size(14).color(sub()),
+                button(if a.edit_token { "Đóng" } else { "Đổi token" }).style(style::ghost)
+                    .on_press_maybe(connected.then_some(Msg::EditToken))
+            ].spacing(8).align_y(iced::Center));
+            if !connected || a.edit_token {
+                right = right.push(row![
+                    credentials(a),
+                    button(if connected { "Cập nhật token" } else { "Kết nối" })
+                        .padding([10, 12]).style(style::main_button)
+                        .on_press_maybe(can_connect(a).then_some(Msg::Connect))
+                ].spacing(10).align_y(iced::Center));
+            }
+        }
+        if connected && a.project_section == ProjectSection::Integrations {
             right = right.push(column![
-                text("Pull request Bitbucket").size(14).font(BOLD),
+                style::title("Pull request Bitbucket"),
+                text("Token dùng chung cho workspace trên máy này.").size(14).color(sub()),
                 row![
                     text_input("API token có quyền tạo PR", &a.bitbucket_token)
                         .secure(true).style(style::field).padding(9).on_input(Msg::BitbucketToken),
@@ -2827,6 +3016,11 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             ].spacing(6));
         }
         if a.show_accounts {
+            right = right.push(row![
+                style::title("Tài khoản test"),
+                horizontal_space(),
+                button("Về Review & QA").style(style::ghost).on_press(Msg::Accounts)
+            ].align_y(iced::Center));
             if let Some(saved) = current {
                 right = right.push(text(format!("Dự án {}", saved.id)))
                     .push(text("Mỗi vai trò có một tài khoản. Lưu lại cùng tên để cập nhật.").size(14));
@@ -2894,83 +3088,84 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             } else {
                 right = right.push(text("Lưu liên kết trước khi thêm tài khoản test."))
             }
-        } else {
-            let selected = choices.iter().find(|w| w.id == p.id).cloned();
-            right = right
-                .push(row![
-                    style::title("Liên kết dự án"),
-                    horizontal_space(),
-                    button("Sao chép mẫu task").style(style::ghost)
-                        .padding([7, 10]).on_press(Msg::CopyTemplate)
-                ].align_y(iced::Center))
-                .push(text("Dự án ClickUp").size(15).font(BOLD))
-                .push(
-                    pick_list(choices, selected, |w| Msg::Edit(w.id))
-                        .text_size(15)
-                        .placeholder("Chọn List từ các task đã đồng bộ")
-                        .style(style::select)
-                        .width(Fill)
-                        .padding(11),
-                )
-                .push(text("Thư mục mã nguồn").size(15).font(BOLD))
-                .push(
-                    row![
-                        text_input("Chọn thư mục gốc Git", &p.repo)
-                            .on_input(|s| Msg::Set(1, s))
-                            .style(style::field)
-                            .padding(11),
-                        button("Chọn thư mục")
-                            .style(style::ghost)
-                            .padding(11)
-                            .on_press(Msg::Pick(1))
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Center),
-                )
-                .push(
-                    text("Agent tự đọc mã và tài liệu trên nhánh Git hiện tại khi bắt đầu task.")
-                        .size(14)
-                        .color(sub()),
-                )
-                .push(
-                    button(row![
-                        text("Cấu hình nâng cao").width(Fill),
-                        canvas(DisclosureArrow { expanded: a.advanced, color: sub() })
-                            .width(12).height(12),
-                    ].align_y(iced::Center))
-                    .padding([8, 12]).width(Fill)
-                    .style(style::ghost)
-                    .on_press(Msg::Advanced),
-                );
-            if a.advanced {
-                if !a
-                    .data
-                    .projects
-                    .iter()
-                    .any(|saved| saved.id == p.id && saved.repo == p.repo)
-                {
-                    right = right.push(text("Phạm vi ClickUp tùy chỉnh").size(14)).push(
-                        text_input("List ID, folder:ID, space:ID hoặc field:ID:giá_trị", &p.id)
-                            .on_input(|v| Msg::Set(0, v))
-                            .style(style::field)
-                            .padding(9),
-                    );
-                }
-                right = right.push(
-                    row![
-                        style::title("Công cụ và kiểm thử"),
+        } else if matches!(a.project_section, ProjectSection::Overview | ProjectSection::Build | ProjectSection::Qa) {
+            if a.project_section == ProjectSection::Overview {
+                let lists = choices.into_iter().filter(|choice| is_clickup_list_id(&choice.id)).collect::<Vec<_>>();
+                let selected = lists.iter().find(|w| w.id == p.id).cloned();
+                right = right
+                    .push(row![
+                        style::title("Liên kết dự án"),
                         horizontal_space(),
-                        button("Tài khoản test")
-                            .style(style::ghost)
-                            .padding([8, 11])
-                            .on_press(Msg::Accounts)
-                    ]
-                    .align_y(iced::Center),
-                );
-                right = right.push(
-                    checkbox("Dự án Android có build và gửi APK", p.android())
-                        .on_toggle(|v| Msg::Kind(if v { "android_app" } else { "other" }.into())),
-                );
+                        button("Sao chép mẫu task").style(style::ghost)
+                            .padding([7, 10]).on_press(Msg::CopyTemplate)
+                    ].align_y(iced::Center))
+                    .push(text("List ClickUp").size(15).font(BOLD))
+                    .push(
+                        pick_list(lists, selected, |w| Msg::Edit(w.id))
+                            .text_size(15)
+                            .placeholder("Chọn List từ các task đã đồng bộ")
+                            .style(style::select)
+                            .width(Fill)
+                            .padding(11),
+                    )
+                    .push(text("Thư mục mã nguồn").size(15).font(BOLD))
+                    .push(
+                        row![
+                            text_input("Chọn thư mục gốc Git", &p.repo)
+                                .on_input(|s| Msg::Set(1, s))
+                                .style(style::field)
+                                .padding(11),
+                            button("Chọn thư mục")
+                                .style(style::ghost)
+                                .padding(11)
+                                .on_press(Msg::Pick(1))
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Center),
+                    );
+                let kind = if p.android() { "Mobile Android" }
+                    else if p.web() { "Frontend web" }
+                    else if p.backend() { "Backend" }
+                    else { "Chưa xác định" };
+                right = right.push(row![
+                    text("Loại dự án").width(165),
+                    text(kind).width(Fill),
+                    button(if a.editing_project_kind { "Đóng" } else { "Chỉnh loại dự án" })
+                        .style(style::ghost).padding([7, 9]).on_press(Msg::EditProjectKind),
+                ].spacing(8).align_y(iced::Center));
+                if a.editing_project_kind {
+                    right = right.push(pick_list(["Mobile Android", "Frontend web", "Backend", "Chưa xác định"], Some(kind), |label| {
+                        Msg::Kind(match label {
+                            "Mobile Android" => "android_app",
+                            "Frontend web" => "web",
+                            "Backend" => "backend",
+                            _ => "other",
+                        }.into())
+                    }).style(style::select).padding([7, 9]));
+                }
+                if current.is_some() && !is_clickup_list_id(&p.id) {
+                    right = right.push(text("Đây là liên kết cũ. Nếu muốn chuyển sang liên kết theo List, hãy gỡ liên kết cũ trước để tránh trùng task.").size(14).color(sub()));
+                }
+            }
+            if a.project_section == ProjectSection::Build {
+                right = right.push(style::title("Build và deploy"));
+                if !p.android() && !p.prepares_qa_environment() {
+                    right = right.push(text("Chưa xác định loại dự án. Chỉ chỉnh trong Tổng quan nếu cần build hoặc deploy.").size(14).color(sub()))
+                        .push(button("Về Tổng quan").style(style::ghost).on_press(Msg::ProjectSection(ProjectSection::Overview)));
+                }
+                if p.prepares_qa_environment() {
+                    right = right
+                        .push(text(if p.backend() { "Script deploy local" } else { "Script build web" }).font(BOLD).size(15))
+                        .push(text_input("Ví dụ scripts/qa.ps1 hoặc scripts/qa.sh", &p.delivery_script)
+                            .on_input(|s| Msg::Set(22, s)).padding(9).style(style::field))
+                        .push(text("Script trong repo chỉ chạy sau khi Review đạt và bạn bấm tiếp tục.").size(14).color(sub()));
+                    if p.backend() {
+                        right = right
+                            .push(text_input("http://127.0.0.1:8080/health", &p.local_api_url)
+                                .on_input(|s| Msg::Set(23, s)).padding(9).style(style::field))
+                            .push(text("URL kiểm tra backend local phải trả HTTP 2xx. QA dùng curl hoặc bộ test API của dự án.").size(14).color(sub()));
+                    }
+                }
                 if p.android() {
                     let checking = a.device_check.as_ref().is_some_and(|check| check.result.is_none());
                     let status: Element<'_, Msg> = match a.device_check.as_ref().filter(|check| check.matches(&p)) {
@@ -3032,6 +3227,19 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         ].spacing(6)
                     );
                 }
+            }
+            if a.project_section == ProjectSection::Qa {
+                right = right.push(
+                    row![
+                        style::title("Review và QA"),
+                        horizontal_space(),
+                        button("Tài khoản test")
+                            .style(style::ghost)
+                            .padding([8, 11])
+                            .on_press(Msg::Accounts)
+                    ]
+                    .align_y(iced::Center),
+                );
                 right = right.push(
                     row![
                         text("Claude CLI").width(165),
@@ -3066,6 +3274,13 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     )
                     .push(
                         column![
+                            checkbox("Dùng kịch bản QA do Dev soạn", p.qa_from_dev)
+                                .on_toggle(Msg::QaFromDev),
+                            text(if p.qa_from_dev {
+                                "Review và QA dùng kịch bản trong task. Dev có thể chỉnh bản Agent soạn sau khi lập trình."
+                            } else {
+                                "Review và QA dùng tệp kịch bản .md của Tester trên ClickUp."
+                            }).size(14).color(sub()),
                             text("Hướng dẫn test theo vai trò").font(BOLD).size(15),
                             text_input("Ví dụ: Đọc docs/qa.md, kiểm tra quyền xem đơn của QA", &p.test_guide)
                                 .on_input(|s| Msg::Set(19, s)).padding(9).style(style::field),
@@ -3090,7 +3305,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 right = right
                     .push(text("Claude CLI dùng phiên đăng nhập Claude.ai trên máy.").size(14));
             }
-            if current.is_some() {
+            if current.is_some() && a.project_section == ProjectSection::Overview {
                 bar = bar.push(if a.confirm == "remove" {
                     go("Xác nhận gỡ", Action::Remove(p.id.clone())).style(button::danger)
                 } else {
@@ -3098,14 +3313,13 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         .on_press_maybe(current.is_some().then_some(Msg::Confirm("remove".into())))
                         .style(button::text)
                 });
-                bar = bar.push(horizontal_space());
             }
             bar = bar.push(
-                button(text("Lưu liên kết").font(BOLD))
+                button(text(if current.is_some() { "Lưu cấu hình" } else { "Lưu liên kết" }).font(BOLD))
                     .style(style::main_button)
                     .padding([11, 18])
                     .on_press_maybe(
-                        (connected && !a.busy && !p.id.is_empty() && !p.repo.trim().is_empty())
+                        (connected && !a.busy && (is_clickup_list_id(&p.id) || current.is_some()) && !p.repo.trim().is_empty())
                             .then(|| Msg::Go(Action::Link(p.clone()))),
                     ),
             );
@@ -3115,7 +3329,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
         filters.extend(
             [
                 Link, Analyze, Info, Ready, Start, Run, Audit, Check, Tech, Question, Wait, Roles,
-                AwaitChecks, CheckFailed, Review, Build, Upload, Tester, Close, Done,
+                AwaitChecks, AwaitEnvironment, CheckFailed, Review, Build, Upload, Tester, Close, Done,
             ]
             .map(|p| p.label().to_string()),
         );
@@ -3408,6 +3622,9 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     Tech if j.qa_blocked => "QA cần bạn xem kết quả và chọn cách tiếp tục.",
                     Tech => "Mình cần bạn kiểm tra vướng mắc kỹ thuật.",
                     AwaitChecks => "Đã lập trình xong. Chưa kiểm thử. Bấm Chạy Review và QA để bắt đầu kiểm tra.",
+                    AwaitEnvironment if j.cfg.as_ref().is_some_and(Project::backend) =>
+                        "Review đã đạt. Bấm Deploy local và chạy QA để kiểm thử backend.",
+                    AwaitEnvironment => "Review đã đạt. Bấm Build web và chạy QA để kiểm thử frontend.",
                     CheckFailed => "Còn mục tiêu chưa đạt. Xem báo cáo để quyết định sửa tiếp hoặc build APK.",
                     Build => "Kiểm tra cấu hình Android trước khi build.",
                     Upload => "Kiểm tra tệp APK trước khi gửi lên ClickUp.",
@@ -3891,13 +4108,21 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 );
             }
             if a.tab == TaskTab::QaScenario {
+                let from_dev = j.cfg.as_ref().or(project).is_some_and(|p| p.qa_from_dev);
                 right = right.push(style::title("Kịch bản kiểm thử"))
-                    .push(text("Đính kèm kịch bản trên ClickUp để Review và QA đọc các bước, dữ liệu mẫu và kết quả mong đợi.").size(14).color(sub()));
-                if j.qa_files.is_empty() {
-                    right = right.push(text("Chưa có tệp kịch bản đã đọc. Thêm tệp trên ClickUp rồi chạy lại Review.").size(14).color(sub()));
-                } else if j.can_edit_qa_scenario() && !a.busy {
+                    .push(text(if from_dev {
+                        "Review và QA dùng kịch bản của Dev. Thêm hoặc chỉnh thao tác, điều kiện và kết quả mong đợi ở đây."
+                    } else {
+                        "Đính kèm một tệp .md trên ClickUp. Ghi thao tác và kết quả mong đợi cho từng ca. Thêm vai trò và dữ liệu mẫu nếu cần."
+                    }).size(14).color(sub()))
+                    .push(button("Sao chép gợi ý kịch bản .md").style(style::ghost)
+                        .padding([7, 10]).on_press(Msg::CopyQaTemplate));
+                let mut markdown = j.qa_files.iter().filter(|file| file.is_markdown()).peekable();
+                if !from_dev && markdown.peek().is_none() {
+                    right = right.push(text("Chưa thấy kịch bản .md. Thêm tệp trên ClickUp rồi chạy lại Review.").size(14).color(sub()));
+                } else if !from_dev && j.can_edit_qa_scenario() && !a.busy {
                     let auto = QaFile { id: String::new(), name: "Tự chọn tệp kịch bản".into() };
-                    let choices = std::iter::once(auto.clone()).chain(j.qa_files.iter().cloned()).collect::<Vec<_>>();
+                    let choices = std::iter::once(auto.clone()).chain(markdown.cloned()).collect::<Vec<_>>();
                     let selected = choices.iter().find(|file| file.id == j.qa_attachment).cloned().or(Some(auto));
                     let key = j.id.clone();
                     let revision = j.revision;
@@ -3909,7 +4134,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     right = right.push(text(format!("Tệp dùng cho Review & QA · {}", source.file.name))
                         .size(14).font(BOLD).color(cyan()));
                 }
-                right = right.push(text("Ghi chú bổ sung cho QA").size(14).font(BOLD));
+                right = right.push(text(if from_dev { "Kịch bản Dev" } else { "Ghi chú bổ sung cho QA" }).size(14).font(BOLD));
                 if let Some(content) = a.qa_scenarios.get(&j.id) {
                     let key = j.id.clone();
                     let mut field = text_editor(content).height(160).size(15).padding(11)
@@ -3920,7 +4145,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     let scenario = content.text().trim().to_owned();
                     right = right.push(field);
                     if j.can_edit_qa_scenario() {
-                        bar = bar.push(button("Lưu ghi chú QA").style(style::main_button).padding([7, 12])
+                        bar = bar.push(button(if from_dev { "Lưu kịch bản Dev" } else { "Lưu ghi chú QA" }).style(style::main_button).padding([7, 12])
                             .on_press_maybe((!a.busy && scenario != j.qa_scenario).then(||
                                 Msg::Go(Action::QaScenario(j.id.clone(), j.revision, scenario)))));
                     }
@@ -4190,7 +4415,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                         let settings = project.filter(|p| p.repo == cfg.repo && p.android()).unwrap_or(cfg);
                         let serials = settings.device_serials();
                         if serials.is_empty() {
-                            right = right.push(text("Thêm thiết bị ADB trong Liên kết dự án để chạy QA Android.").size(14).color(sub()));
+                            right = right.push(text("Thêm thiết bị ADB trong Dự án → Build & Deploy để chạy QA Android.").size(14).color(sub()));
                         } else {
                             let automatic = "Tự chọn thiết bị sẵn sàng";
                             let preferred = opts.device.as_deref().unwrap_or(&j.qa_device);
@@ -4295,7 +4520,10 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     Ready if j.already_implemented() => "",
                     Ready => "Thực thi",
                     Run if !j.session.is_empty() => "Tiếp tục lập trình",
+                    AwaitChecks if j.cfg.as_ref().is_some_and(Project::prepares_qa_environment) => "Chạy Review",
                     AwaitChecks => "Chạy Review và QA",
+                    AwaitEnvironment if j.cfg.as_ref().is_some_and(Project::backend) => "Deploy local và chạy QA",
+                    AwaitEnvironment => "Build web và chạy QA",
                     CheckFailed => "Sửa tiếp",
                     Tech => match j.blocked_stage {
                         Some(Audit) if j.verified_reply && !j.qa_question.is_empty() => "Xem lại kịch bản và chạy QA",
@@ -4369,7 +4597,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                             .on_press(Msg::Confirm("resend".into()))
                     });
                 }
-                if !a.busy && !j.inactive && matches!(j.phase, Roles | Review | Audit | Check) {
+                if !a.busy && !j.inactive && matches!(j.phase, Roles | Review | Audit | Check | AwaitEnvironment) {
                     right = right.push(
                         go("Yêu cầu sửa tiếp", Action::Revise(j.id.clone(), j.revision))
                             .style(button::text),
@@ -4611,6 +4839,15 @@ fn poll_background(a: &mut App) {
         let results = a.pet.analysis_results(&a.data, &data, busy);
         let prs = a.pet.pull_request_results(&a.data, &data);
         a.pet.announce(new_alerts + results + prs);
+        for job in &data.jobs {
+            if let Some(editor) = a.qa_scenarios.get_mut(&job.id) {
+                if a.data.jobs.iter().find(|old| old.id == job.id).is_some_and(|old|
+                    old.qa_scenario != job.qa_scenario && editor.text().trim() == old.qa_scenario.trim()
+                ) {
+                    *editor = text_editor::Content::with_text(&job.qa_scenario);
+                }
+            }
+        }
         a.data = data;
         if changed {
             refresh_preview(a);

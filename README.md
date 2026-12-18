@@ -125,7 +125,7 @@ Phân tích và lập trình lưu ID riêng cho từng task. Phân tích chuyể
 ## Kết nối và liên kết
 
 1. Mở **Liên kết dự án**. Nhập token ClickUp cá nhân. Khi đã kết nối, chọn Đổi token để thay thế token nếu cần. NeuraTask tự lấy danh sách Workspace và tự chọn nếu chỉ có một. Khi cập nhật token, ứng dụng giữ nguyên Workspace đã liên kết. Token chỉ được lưu vào kho hệ điều hành khi đồng bộ thành công. Thử với workspace kiểm thử trước. Một hồ sơ ứng dụng hỗ trợ một tài khoản và workspace.
-2. Chọn List từ các task đã đồng bộ, sau đó chọn thư mục gốc Git có ít nhất một commit. Trong **Nâng cao** có tùy chọn liên kết theo ID, cấu hình CLI, build Android và kiểm thử. Bot tự tìm Claude ở các vị trí cài đặt thông dụng. Nếu cần, chọn CLI tin cậy trước khi thực thi.
+2. Chọn List từ các task đã đồng bộ, sau đó chọn thư mục gốc Git có ít nhất một commit. Các mục **Tổng quan**, **Build & Deploy**, **Môi trường**, **Review & QA** và **Tích hợp** nằm trên đầu trang của dự án. Bot tự tìm Claude ở các vị trí cài đặt thông dụng. Nếu cần, chọn CLI tin cậy trước khi thực thi.
 3. Bot đọc lại nhánh Git khi bắt đầu task và tạo worktree từ commit của nhánh đó. Agent tự đọc tài liệu và mã trong worktree. Thay đổi chưa commit ở thư mục gốc không đi theo worktree.
 4. **Lưu liên kết** kích hoạt phân tích các task phù hợp đang chờ. Chọn **Danh sách Task** để xem báo cáo hoặc lọc **Cần tôi xử lý**. Đồng bộ chi tiết khoảng 2 phút một lần khi rảnh hoặc sớm hơn khi phát hiện cập nhật. Khi mất kết nối, kiểm tra thời điểm đồng bộ thành công tại chân cửa sổ.
 
@@ -139,13 +139,27 @@ Khi gửi câu hỏi, bot dùng trường người dùng Tester, QA hoặc Ngư�
 
 ## Build APK bằng Agent
 
-Trong **Liên kết dự án → Nâng cao**, bật **Dự án Android có build và gửi APK**. Chọn thư mục đầu ra bên trong kho Git. Ví dụ, Android thường dùng `app/build/outputs/apk/debug` và Flutter dùng `build/app/outputs/flutter-apk`. Bấm **Quét ADB** và thêm các máy được dùng để QA, hoặc nhập các serial cách nhau bằng dấu phẩy. Với thiết bị đã ghép đôi qua Wi-Fi, nhập IP và cổng kết nối rồi bấm **Kết nối Wi-Fi**. Có thể lọc chỉ hiện các máy đã kết nối. Nếu app cần đường dẫn ADB riêng, nhập đường dẫn đầy đủ đến tệp thực thi. Lưu liên kết để áp dụng danh sách.
+Khi chọn repo trong **Dự án → Tổng quan**, NeuraTask thử nhận diện **Mobile Android**, **Frontend web** hoặc **Backend** từ cấu hình trong repo. Repo thiếu dấu hiệu rõ hoặc có nhiều loại dự án sẽ hiện **Chưa xác định** và vẫn có thể lưu liên kết. Dùng **Chỉnh loại dự án** khi cần. Android dùng quy trình build APK. Frontend web và Backend chạy Review riêng trước. Sau khi Review đạt, bấm **Build web và chạy QA** hoặc **Deploy local và chạy QA** theo loại dự án.
+
+Frontend web và Backend dùng script `.ps1` hoặc `.sh` trong repo, chạy trong worktree đã Review. Script Backend cần đưa service lên nền, trả mã thoát khi hoàn tất và phục vụ URL kiểm tra local. Ví dụ dùng `http://127.0.0.1:8080/health`. NeuraTask chờ HTTP 2xx rồi Agent QA chạy curl hoặc bộ test API theo kịch bản. Dùng dữ liệu test và bỏ qua các thư mục build sinh ra trong Git. Không cấu hình script production cho luồng kiểm thử local.
+
+Với Frontend web và Backend, sau khi lưu liên kết, vào **Dự án → Môi trường** để thêm và chọn profile cho task mới. Mỗi profile có thể lưu máy chủ, user, DB, môi trường, service và URL health check local riêng. Mật khẩu và các biến bổ sung dạng JSON được lưu trong kho bảo mật hệ điều hành. Để trống ô bí mật khi sửa nếu muốn giữ giá trị đã lưu.
+
+Nhập host và cổng riêng cho server và DB, lưu profile rồi bấm **Kiểm tra kết nối**. NeuraTask thử TCP đồng thời cho hai đích và hiển thị kết quả riêng. Phép thử kiểm tra mạng và cổng. Việc xác thực tài khoản và kiểm tra database thực tế vẫn do script hoặc bộ test của dự án thực hiện.
+
+Script build web hoặc deploy backend nhận các biến `NEURATASK_PROFILE`, `NEURATASK_SERVER_HOST`, `NEURATASK_SERVER_USER`, `NEURATASK_SERVER_PASSWORD`, `NEURATASK_DB_HOST`, `NEURATASK_DB_NAME`, `NEURATASK_DB_USER`, `NEURATASK_DB_PASSWORD`, `NEURATASK_ENVIRONMENT`, `NEURATASK_SERVICE` cùng các biến bổ sung. Backend nhận thêm `NEURATASK_HEALTH_URL`. Profile cung cấp dữ liệu cho script của dự án. Việc SSH hoặc kết nối DB do script được cấu hình thực hiện.
+
+Khi repo được nhận diện là **Mobile Android**, vào **Build & Deploy** để xem hoặc chỉnh thư mục đầu ra APK. Ví dụ, Android thường dùng `app/build/outputs/apk/debug` và Flutter dùng `build/app/outputs/flutter-apk`. Bấm **Quét ADB** và thêm các máy được dùng để QA, hoặc nhập các serial cách nhau bằng dấu phẩy. Với thiết bị đã ghép đôi qua Wi-Fi, nhập IP và cổng kết nối rồi bấm **Kết nối Wi-Fi**. Có thể lọc chỉ hiện các máy đã kết nối. Nếu app cần đường dẫn ADB riêng, nhập đường dẫn đầy đủ đến tệp thực thi. Lưu liên kết để áp dụng danh sách.
 
 Khi bạn bật **Tự thực thi task đã phân tích rõ**, lần đồng bộ có thể khởi chạy task đủ căn cứ. Nếu phân tích còn thiếu thông tin hoặc workflow ClickUp chưa rõ, task cần xử lý trước khi chạy. Với task “làm giống vai trò khác”, Agent tìm luồng gốc trong mã nguồn và đối chiếu phần dùng lại cùng quyền của vai trò đích.
 
 Ở bước **Review & QA**, chọn một máy trong mục **Thiết bị QA** hoặc để app tự chọn. Tự chọn lấy máy đầu tiên đã kết nối và khởi động xong theo thứ tự trong danh sách dự án. Khi bạn chỉ định một máy, QA chờ xử lý nếu máy đó chưa sẵn sàng. Agent build bản kiểm thử trong worktree, NeuraTask cài APK bằng đúng serial và Agent QA mở ứng dụng, thực hiện từng tình huống trong mô tả rồi đối chiếu kết quả quan sát với yêu cầu. Khi QA đạt, Agent build một APK mới để gửi tester. Sau khi ClickUp xác nhận tệp, task chuyển sang **Chờ tester xác nhận**. Khi tester chuyển task sang **Closed** trên ClickUp, NeuraTask kiểm tra nhánh task để tạo PR. Nếu task có yêu cầu sửa mới, vòng sửa tiếp tục trên cùng worktree.
 
-Trong chi tiết task, tab **Kịch bản QA** chọn kịch bản từ tệp đính kèm trên ClickUp. Nếu chỉ có một tệp phù hợp, NeuraTask có thể tự chọn. Agent Review đọc tệp để lập các ca với bước thực hiện và kết quả mong đợi. Agent QA đọc lại đúng phiên bản tệp, ghi bằng chứng cho mỗi ca và dừng để làm rõ nếu kịch bản còn thiếu. Có thể nhập ghi chú bổ sung tại đây. Khi có điểm chỉ tester mới xác nhận được, bot soạn câu hỏi để bạn duyệt rồi chạy lại Review & QA sau khi có câu trả lời. Tệp văn bản UTF-8, PDF, ảnh, Word và Excel được hỗ trợ với giới hạn tải 4 MB mỗi tệp.
+Trong chi tiết task, tab **Kịch bản QA** dùng một tệp Markdown UTF-8 (.md) đính kèm trên ClickUp. NeuraTask tự chọn nếu chỉ thấy một tệp .md. Nếu có nhiều tệp .md, chọn tệp kịch bản cần dùng. Dùng nút **Sao chép gợi ý kịch bản .md** hoặc [xem mẫu](docs/mau-kich-ban-qa.md). Mỗi ca nên có thao tác và kết quả quan sát được. Có thể trình bày bằng đoạn văn, danh sách hoặc bảng, thêm mục tiêu, điều kiện chuẩn bị và dữ liệu mẫu khi cần.
+
+Review trích các ca và QA dùng đúng phiên bản tệp để ghi bằng chứng. Khi thiếu chi tiết khiến một ca không thể kiểm chứng, Agent soạn câu hỏi cụ thể để bạn duyệt. Ghi chú và các tệp đính kèm khác vẫn dùng được làm thông tin tham khảo.
+
+Với dự án Backend hoặc dự án giao việc soạn kịch bản cho Dev, bật **Dùng kịch bản QA do Dev soạn** trong tab **Review & QA** của dự án. Agent lập trình có thể tạo bản nháp trong tab **Kịch bản QA** sau khi sửa code. Dev có thể tự viết hoặc chỉnh sửa kịch bản trước khi bấm **Chạy Review và QA**. Review đối chiếu kịch bản với mục tiêu đã thống nhất, còn QA kiểm chứng trên môi trường test của dự án. Thiếu kịch bản hoặc bằng chứng thì task chờ Dev xử lý. Cấu hình được lưu trong task khi bắt đầu thực thi.
 
 Khi dùng Claude CLI, NeuraTask cấp quyền theo lượt chạy cho các lệnh Gradle `assemble…`, Flutter `build apk` và thao tác ADB cơ bản trên thiết bị QA đã chọn. Claude vẫn áp dụng các quy tắc hỏi quyền hoặc từ chối đã cấu hình. Thiết bị phải cấp quyền gỡ lỗi ADB trước khi dùng.
 
@@ -155,7 +169,7 @@ CLI tùy chỉnh nhận `action=build_apk`, `apk_dir`, `id`, `purpose`, `instruc
 
 ## Tài khoản và kiểm thử theo vai trò
 
-Trong cấu hình nâng cao của dự án, để trống **Bộ test tùy chọn** và nhập kịch bản hoặc đường dẫn tài liệu trong repo vào **Hướng dẫn test theo vai trò**. Ví dụ, nhập “Đọc docs/qa.md và kiểm tra quyền duyệt đơn của Manager”. Lưu liên kết. Nếu đã lưu vai trò trong **Tài khoản test**, Agent QA tự tìm tài liệu ngay cả khi ô hướng dẫn trống.
+Trong tab **Review & QA** của dự án, để trống **Bộ test tùy chọn** và nhập kịch bản hoặc đường dẫn tài liệu trong repo vào **Hướng dẫn test theo vai trò**. Ví dụ, nhập “Đọc docs/qa.md và kiểm tra quyền duyệt đơn của Manager”. Lưu liên kết. Nếu đã lưu vai trò trong **Tài khoản test**, Agent QA tự tìm tài liệu ngay cả khi ô hướng dẫn trống.
 
 Khi có hướng dẫn hoặc vai trò và không có bộ test ngoài, task mới tự chạy bước QA kể cả khi tùy chọn QA chung đang tắt. Agent QA dựa vào yêu cầu task và thay đổi trong Git để chỉ kiểm tra chức năng đã sửa, các luồng chịu ảnh hưởng trực tiếp và vai trò liên quan. Nếu không thể chạy riêng các test cần thiết, Agent phải báo lý do và dừng. Không nhập thông tin đăng nhập vào hướng dẫn.
 
@@ -199,7 +213,7 @@ Khi ClickUp xác nhận **Closed** sau bàn giao, NeuraTask chuyển toàn bộ 
 
 Khi ClickUp xác nhận **Closed**, NeuraTask so sánh worktree với phiên bản đã bàn giao. Nếu nhánh task thực sự có thay đổi, bot commit, push nhánh task và tạo PR nháp vào nhánh gốc. **Mở PR** có trong chi tiết task và thông báo. Trên Bitbucket hoặc GitHub, bạn có thể xem thay đổi, đánh dấu PR sẵn sàng rồi merge. Nếu Git hoặc dịch vụ PR trả lỗi, xem chi tiết trong task rồi chọn **Thử lại tạo PR** sau khi xử lý. APK được bàn giao trước khi dùng phiên bản này có thể thiếu thông tin để xác minh mã nguồn.
 
-Git sử dụng quyền fetch và push đã cấu hình cho `origin`. NeuraTask thử lấy token PR từ trình quản lý thông tin đăng nhập Git. Với Bitbucket Cloud, có thể lưu API token có quyền đọc và tạo PR tại **Liên kết dự án → Nâng cao → Pull request Bitbucket**. Token được lưu trong kho bảo mật hệ điều hành. Khi chạy app từ terminal, có thể cấu hình `NEURATASK_BITBUCKET_TOKEN` cho Bitbucket hoặc `GH_TOKEN` / `GITHUB_TOKEN` cho GitHub.
+Git sử dụng quyền fetch và push đã cấu hình cho `origin`. NeuraTask thử lấy token PR từ trình quản lý thông tin đăng nhập Git. Với Bitbucket Cloud, có thể lưu API token có quyền đọc và tạo PR tại **Dự án → Tích hợp → Pull request Bitbucket**. Token được lưu trong kho bảo mật hệ điều hành. Khi chạy app từ terminal, có thể cấu hình `NEURATASK_BITBUCKET_TOKEN` cho Bitbucket hoặc `GH_TOKEN` / `GITHUB_TOKEN` cho GitHub.
 
 ## Khôi phục
 

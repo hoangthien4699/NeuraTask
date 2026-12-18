@@ -25,6 +25,7 @@ pub struct Project {
     pub roles: Vec<String>,
     pub pending_roles: Vec<String>,
     pub test_guide: String,
+    pub qa_from_dev: bool,
     pub runner: String,
     pub runner_hash: String,
     pub auto_reply: bool,
@@ -33,6 +34,10 @@ pub struct Project {
     pub android_devices: String,
     pub adb_path: String,
     pub kind: String,
+    pub delivery_script: String,
+    pub local_api_url: String,
+    pub environments: Vec<crate::environment::Profile>,
+    pub active_environment: String,
     pub ai: bool,
     pub id: String,
     pub repo: String,
@@ -46,6 +51,15 @@ pub struct Project {
     pub apk: String,
 }
 impl Project {
+    pub fn environment(&self) -> Option<&crate::environment::Profile> {
+        self.environments.iter().find(|profile| profile.id == self.active_environment)
+    }
+
+    pub fn qa_local_url(&self) -> &str {
+        self.environment().map(|profile| profile.health_url.trim()).filter(|url| !url.is_empty())
+            .unwrap_or_else(|| self.local_api_url.trim())
+    }
+
     pub fn agent_tests(&self) -> bool {
         self.runner.is_empty() && (!self.pending_roles.is_empty() || !self.test_guide.trim().is_empty())
     }
@@ -85,13 +99,14 @@ impl Project {
         }
         ensure!(
             valid_key(&self.id),
-            "Nhập List ID hoặc space:ID, folder:ID, field:ID:giá_trị"
+            "ID liên kết ClickUp không hợp lệ."
         );
         ensure!(
             Path::new(&self.repo).join(".git").exists(),
             "Chọn thư mục gốc Git"
         );
         crate::android::validate(self)?;
+        crate::local_delivery::validate(self)?;
         Ok(())
     }
 }
@@ -106,6 +121,7 @@ pub enum Phase {
     Run,
     AwaitChecks,
     Audit,
+    AwaitEnvironment,
     Check,
     CheckFailed,
     Tech,
@@ -129,6 +145,7 @@ impl Phase {
             Ready => "Sẵn sàng",
             Start => "Chuẩn bị",
             Audit => "Agent review",
+            AwaitEnvironment => "Review đạt · Chờ chuẩn bị kiểm thử",
             Check => "Agent kiểm thử",
             Run => "Đang thực thi",
             AwaitChecks => "Lập trình xong · Chờ Review và QA",
@@ -150,6 +167,11 @@ impl Phase {
 pub struct QaFile {
     pub id: String,
     pub name: String,
+}
+impl QaFile {
+    pub fn is_markdown(&self) -> bool {
+        self.name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
+    }
 }
 impl std::fmt::Display for QaFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -194,6 +216,7 @@ pub struct Job {
     pub qa_question: String,
     pub blocked_stage: Option<Phase>,
     pub work_base: String,
+    pub qa_environment_tree: String,
     pub review_tree: String,
     pub publication: crate::pull_requests::Publication,
     pub qa_delivery_status: String,
@@ -540,10 +563,13 @@ pub fn safe_context(raw: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn is_clickup_list_id(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
+}
+
 pub fn valid_key(key: &str) -> bool {
-    let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
     match key.split(':').collect::<Vec<_>>().as_slice() {
-        [n] | ["space" | "folder", n] => number(n),
+        [n] | ["space" | "folder", n] => is_clickup_list_id(n),
         ["field", k, v] => !k.is_empty() && !v.is_empty(),
         _ => false,
     }

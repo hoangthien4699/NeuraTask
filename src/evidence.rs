@@ -182,8 +182,7 @@ pub fn qa_files(task: &V) -> Vec<QaFile> {
         let mut name = id(&file["title"]);
         if name.is_empty() { name = id(&file["name"]); }
         let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
-        let supported = matches!(ext.as_str(), "pdf" | "md" | "txt" | "csv" | "json" | "docx" | "xlsx" | "png" | "jpg" | "jpeg" | "webp" | "gif");
-        (!key.is_empty() && supported && !attachment_url(file).is_empty()).then(|| QaFile {
+        (!key.is_empty() && ext == "md" && !attachment_url(file).is_empty()).then(|| QaFile {
             id: key,
             name: name.chars().filter(|c| !c.is_control()).take(160).collect(),
         })
@@ -191,24 +190,12 @@ pub fn qa_files(task: &V) -> Vec<QaFile> {
 }
 
 pub fn choose_qa_file<'a>(files: &'a [QaFile], selected: &str) -> Option<&'a QaFile> {
+    let mut markdown = files.iter().filter(|file| file.is_markdown());
     if !selected.is_empty() {
-        return files.iter().find(|file| file.id == selected);
+        return markdown.find(|file| file.id == selected);
     }
-    let named = |file: &&QaFile| {
-        let name = file.name.to_lowercase().replace(['_', '-'], " ");
-        name.split(|c: char| !c.is_alphanumeric()).any(|word| word == "qa")
-            || ["kịch bản", "kich ban", "kiểm thử", "kiem thu", "test case", "testcase", "test plan"].iter()
-                .any(|word| name.contains(word))
-    };
-    let mut labelled = files.iter().filter(named);
-    if let Some(first) = labelled.next() {
-        return labelled.next().is_none().then_some(first);
-    }
-    let mut documents = files.iter().filter(|file| {
-        file.name.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(), "pdf" | "md" | "txt" | "csv" | "json" | "docx" | "xlsx"))
-    });
-    let first = documents.next()?;
-    documents.next().is_none().then_some(first)
+    let first = markdown.next()?;
+    markdown.next().is_none().then_some(first)
 }
 
 pub fn qa_content(task: &V, file: QaFile) -> Result<(QaSource, V)> {
@@ -230,13 +217,14 @@ fn qa_file_selection_and_content_are_bound_to_one_task_attachment() -> Result<()
     let task = json!({"attachments":[
         {"id":"spec","title":"Yêu cầu.pdf","url":"https://attachments.clickup.com/spec.pdf"},
         {"id":"sheet","title":"Test cases.xlsx","url":"https://attachments.clickup.com/cases.xlsx"},
+        {"id":"scenario","title":"Quay video.MD","url":"https://attachments.clickup.com/cases.md"},
         {"id":"apk","title":"build.apk","url":"https://attachments.clickup.com/build.apk"}
     ]});
     let files = qa_files(&task);
-    assert_eq!(files.len(), 2);
+    assert_eq!(files.len(), 1);
     let source = choose_qa_file(&files, "").unwrap();
-    assert_eq!(source.id, "sheet");
-    assert_eq!(choose_qa_file(&files, "spec").unwrap().id, "spec");
+    assert_eq!(source.id, "scenario");
+    assert!(choose_qa_file(&files, "spec").is_none());
     assert!(choose_qa_file(&files, "apk").is_none());
     let mut excel = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
     excel.start_file("xl/sharedStrings.xml", zip::write::SimpleFileOptions::default())?;
@@ -244,15 +232,16 @@ fn qa_file_selection_and_content_are_bound_to_one_task_attachment() -> Result<()
     excel.start_file("xl/worksheets/sheet1.xml", zip::write::SimpleFileOptions::default())?;
     excel.write_all(br#"<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>Video plays</t></is></c></row></sheetData></worksheet>"#)?;
     let bytes = excel.finish()?.into_inner();
+    assert!(id(&block("cases.xlsx", &bytes)?["text"]).contains("A1: Open GS | B1: Video plays"));
     let (read, block) = qa_content_with(&task, source.clone(), |url| {
-        assert!(url.ends_with("cases.xlsx"));
-        Ok(bytes)
+        assert!(url.ends_with("cases.md"));
+        Ok("GS chọn Quay video. Mong đợi video phát lại được.".as_bytes().to_vec())
     })?;
     assert_eq!(read.file, *source);
     assert_eq!(read.digest.len(), 64);
-    assert!(id(&block["text"]).contains("A1: Open GS | B1: Video plays"));
+    assert!(id(&block["text"]).contains("Mong đợi video phát lại được"));
     let mut ambiguous = files.clone();
-    ambiguous[0].name = "QA v2.pdf".into();
+    ambiguous.push(QaFile { id: "new".into(), name: "Quay video v2.md".into() });
     assert!(choose_qa_file(&ambiguous, "").is_none());
     Ok(())
 }
