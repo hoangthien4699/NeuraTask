@@ -32,7 +32,25 @@ pub fn selected(repo: impl AsRef<Path>, path: &Path) -> Result<String> {
 }
 impl Project {
     pub fn device_testing(&self) -> bool {
-        self.android() && !self.android_device.trim().is_empty()
+        self.android() && !self.device_serials().is_empty()
+    }
+
+    pub fn device_list(&self) -> &str {
+        if self.android_devices.is_empty() {
+            &self.android_device
+        } else {
+            &self.android_devices
+        }
+    }
+
+    pub fn device_serials(&self) -> Vec<&str> {
+        let mut serials = Vec::new();
+        for serial in self.device_list().split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+            if !serials.contains(&serial) {
+                serials.push(serial);
+            }
+        }
+        serials
     }
 
     pub fn android(&self) -> bool {
@@ -81,8 +99,7 @@ pub fn validate(p: &Project) -> Result<()> {
         ensure!(!p.android_auto || (p.ai && p.device_testing()),
             "Để tự chạy Android, hãy bật phân tích Claude và nhập mã thiết bị ADB.");
         if p.device_testing() {
-            ensure!(p.android_device.trim().bytes().all(|b|
-                b.is_ascii_alphanumeric() || b"-_.:[]".contains(&b)),
+            ensure!(p.device_serials().iter().all(|serial| valid_serial(serial)),
                 "Mã thiết bị ADB không hợp lệ.");
             let path = Path::new(p.adb_path.trim());
             ensure!(p.adb_path.trim().is_empty() || (path.is_absolute() && path.is_file()),
@@ -90,6 +107,11 @@ pub fn validate(p: &Project) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn valid_serial(serial: &str) -> bool {
+    !serial.is_empty() && !serial.starts_with('-')
+        && serial.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:[]".contains(&b))
 }
 
 pub fn adb(p: &Project) -> PathBuf {
@@ -103,6 +125,11 @@ pub fn adb(p: &Project) -> PathBuf {
             if file.is_file() { return file; }
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = dirs::home_dir() {
+        let file = home.join("Library/Android/sdk/platform-tools/adb");
+        if file.is_file() { return file; }
+    }
     #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let file = PathBuf::from(local).join("Android/Sdk/platform-tools/adb.exe");
@@ -113,29 +140,88 @@ pub fn adb(p: &Project) -> PathBuf {
     PathBuf::from(if cfg!(windows) { "adb.exe" } else { "adb" })
 }
 
-fn device_command(p: &Project, args: &[&std::ffi::OsStr]) -> Result<String> {
+fn command(p: &Project, args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> Result<String> {
     use std::process::Command;
     let mut command = Command::new(adb(p));
-    command.args(["-s", p.android_device.trim()]).args(args);
+    command.args(args);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     let result = command.output().context("Không mở được ADB. Kiểm tra đường dẫn và Android SDK.")?;
-    ensure!(result.status.success(), "ADB không hoàn thành: {}", String::from_utf8_lossy(&result.stderr).trim());
+    ensure!(result.status.success(), "ADB không hoàn thành: {}",
+        String::from_utf8_lossy(if result.stderr.is_empty() { &result.stdout } else { &result.stderr }).trim());
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
 }
 
-pub fn check_device(p: &Project) -> Result<()> {
-    ensure!(p.device_testing(), "Chưa chọn thiết bị kiểm thử Android.");
-    ensure!(device_command(p, &["get-state".as_ref()])? == "device",
-        "Thiết bị ADB chưa sẵn sàng. Hãy kiểm tra kết nối và bật gỡ lỗi USB.");
-    Ok(())
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub serial: String,
+    pub state: String,
+    pub model: String,
+}
+
+pub fn devices(p: &Project, endpoint: Option<&str>) -> Result<Vec<Device>> {
+    let connected = if let Some(endpoint) = endpoint {
+        let endpoint: std::net::SocketAddr = endpoint.trim().parse()
+            .context("Nhập địa chỉ IP và cổng ADB, ví dụ 192.168.1.20:5555.")?;
+        ensure!(endpoint.port() != 0, "Cổng ADB không hợp lệ.");
+        let address = endpoint.to_string();
+        Some((command(p, ["connect", &address])?, address))
+    } else {
+        None
+    };
+    let found = parse_devices(&command(p, ["devices", "-l"])?);
+    if let Some((message, address)) = connected {
+        ensure!(found.iter().any(|device| device.serial == address && device.state == "device"),
+            "Chưa kết nối được {address}. {message}");
+    }
+    Ok(found)
+}
+
+fn parse_devices(output: &str) -> Vec<Device> {
+    output.lines().skip_while(|line| line.trim() != "List of devices attached").skip(1)
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let serial = parts.next()?;
+            let state = parts.next()?;
+            if !valid_serial(serial) {
+                return None;
+            }
+            Some(Device {
+                serial: serial.into(),
+                state: state.into(),
+                model: parts.find_map(|part| part.strip_prefix("model:"))
+                    .unwrap_or_default().replace('_', " "),
+            })
+        }).collect()
+}
+
+pub fn select_device(p: &Project, preferred: &str) -> Result<String> {
+    let pool = p.device_serials();
+    ensure!(!pool.is_empty(), "Thêm thiết bị kiểm thử ADB trong Liên kết dự án.");
+    ensure!(preferred.is_empty() || pool.contains(&preferred), "Thiết bị đã chọn không còn trong danh sách dự án.");
+    let found = devices(p, None)?;
+    let mut blocked = Vec::new();
+    for serial in pool.into_iter().filter(|serial| preferred.is_empty() || *serial == preferred) {
+        let state = found.iter().find(|device| device.serial == serial)
+            .map_or("chưa kết nối", |device| device.state.as_str());
+        if state == "device" {
+            match command(p, ["-s", serial, "shell", "getprop", "sys.boot_completed"]) {
+                Ok(value) if value == "1" => return Ok(serial.into()),
+                Ok(_) => blocked.push(format!("{serial}: đang khởi động")),
+                Err(error) => blocked.push(format!("{serial}: {error}")),
+            }
+        } else {
+            blocked.push(format!("{serial}: {state}"));
+        }
+    }
+    anyhow::bail!("Thiết bị QA chưa sẵn sàng · {}", blocked.join(" · "))
 }
 
 pub fn install_test(p: &Project, apk: &Path) -> Result<()> {
-    let result = device_command(p, &["install".as_ref(), "-r".as_ref(), apk.as_os_str()])?;
+    let result = command(p, ["-s".as_ref(), p.android_device.as_ref(), "install".as_ref(), "-r".as_ref(), apk.as_os_str()])?;
     ensure!(result.lines().any(|line| line.trim() == "Success"), "ADB chưa xác nhận đã cài bản test.");
     Ok(())
 }

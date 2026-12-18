@@ -1,10 +1,21 @@
+use crate::pull_requests::{self, Publication};
 use crate::model::{Phase::*, *};
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::blocking::{multipart, Client};
 use serde_json::{json, Value as V};
 use std::path::Path;
-pub fn vault() -> Result<keyring::Entry> {
-    Ok(keyring::Entry::new("TaskBotTHS", "clickup")?)
+static CLICKUP_TOKEN: crate::credentials::SessionSecret = crate::credentials::SessionSecret::new();
+
+fn vault() -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new("TaskBotTHS", "clickup")
+}
+
+pub fn save_clickup_token(token: &str) -> Result<()> {
+    CLICKUP_TOKEN.store(|| Ok(vault()?.set_password(token)?), token)
+}
+
+pub fn retry_clickup_credentials() {
+    CLICKUP_TOKEN.retry();
 }
 pub fn id(v: &V) -> String {
     v.as_str()
@@ -15,7 +26,14 @@ pub fn id(v: &V) -> String {
 pub struct Api(Client, String, String);
 impl Api {
     pub fn new() -> Result<Self> {
-        Self::with_token(vault()?.get_password()?)
+        let token = CLICKUP_TOKEN.get(|| vault().and_then(|entry| entry.get_password()).map_err(|error| {
+            if matches!(error, keyring::Error::NoEntry) {
+                "Chưa lưu token ClickUp. Mở Liên kết dự án để kết nối."
+            } else {
+                "Chưa đọc được token ClickUp từ kho bảo mật. Bấm Đồng bộ để thử lại."
+            }
+        }))?;
+        Self::with_token(token)
     }
     pub fn with_token(token: String) -> Result<Self> {
         Ok(Self(
@@ -30,6 +48,11 @@ impl Api {
     fn req(&self, m: &str, path: &str) -> reqwest::blocking::RequestBuilder {
         self.0
             .request(m.parse().unwrap(), format!("{}/{path}", self.2))
+            .header("Authorization", &self.1)
+    }
+    fn attachment_delete(&self, workspace: &str, attachment: &str) -> reqwest::blocking::RequestBuilder {
+        let origin = self.2.strip_suffix("/api/v2").unwrap_or(&self.2);
+        self.0.delete(format!("{origin}/api/v3/workspaces/{workspace}/attachments/{attachment}"))
             .header("Authorization", &self.1)
     }
     fn get(&self, path: &str) -> Result<V> {
@@ -184,8 +207,15 @@ impl Api {
                 } else if j.phase == Wait && j.error.is_empty() {
                     let r = self.get(&format!("comment/{}/reply", j.question))?;
                     if let Some(a) = reply(&r, &j.cfg.as_ref().unwrap().tester, &d.me) {
-                        j.output = format!("Phản hồi cần xác nhận từ tester\n{a}");
-                        j.answer = a;
+                        if j.qa_question.is_empty() {
+                            j.output = format!("Phản hồi cần xác nhận từ tester\n{a}");
+                            j.answer = a;
+                        } else {
+                            j.output.push_str(&format!("\n\nTester phản hồi về kịch bản\n{a}"));
+                            j.answer.push_str(&format!("\n\nCâu hỏi QA: {}\nTester làm rõ kịch bản:\n{a}", j.qa_question));
+                            j.qa_cases.clear();
+                            j.blocked_stage = Some(Audit);
+                        }
                         j.verified_reply = true;
                         j.step(Tech)
                     }
@@ -218,28 +248,38 @@ impl Api {
     }
 
     fn tester_update(job: &mut Job, task: &V) {
-        if job.phase != Tester || !job.pending.is_empty() || job.uploaded.is_empty() {
+        if job.phase != Tester || !job.pending.is_empty()
+            || (job.uploaded.is_empty() && job.publication != Publication::AwaitingClose) {
             return;
         }
         let Some(project) = job.cfg.as_ref() else { return };
         let status_type = task["status"]["type"].as_str();
-        if matches!(status_type, Some("closed" | "done"))
-            || job.remote.eq_ignore_ascii_case(&project.done)
-        {
+        if pull_requests::closed(task) {
+            Self::record_closure(job, task);
+            return;
+        }
+        if job.publication != Publication::AwaitingClose
+            && (status_type == Some("done")
+                || (!project.done.is_empty() && job.remote.eq_ignore_ascii_case(&project.done))) {
             job.step(Done);
             return;
         }
         let desc = id(&task["description"]);
         if !job.inactive && (job.remote.eq_ignore_ascii_case(&project.active)
             || job.workflow.testing_status().is_some_and(|status| job.remote.eq_ignore_ascii_case(status))
+            || !job.uploaded.is_empty() && job.workflow.apk_delivery_status()
+                .is_some_and(|status| job.remote.eq_ignore_ascii_case(status))
             || !job.qa_delivery_status.is_empty() && job.remote.eq_ignore_ascii_case(&job.qa_delivery_status))
             && !desc.trim().is_empty() && hash(&desc) != hash(&job.desc)
             && matches_project(task, &job.list)
         {
             job.desc = desc;
-            job.answer = format!("Mô tả ClickUp cập nhật sau khi tester nhận APK:\n{}", job.desc);
+            job.answer = format!("Tester đã cập nhật mô tả trên ClickUp sau khi bàn giao:\n{}", job.desc);
+            job.review_tree.clear();
+            job.publication = Publication::None;
             job.digest.clear();
             job.uploaded.clear();
+            job.upload_zip = false;
             job.qa_delivery_status.clear();
             job.passed.clear();
             job.error.clear();
@@ -290,6 +330,9 @@ impl Api {
                     job.list = id(&task["list"]["id"]);
                 }
                 Self::apply_task_status(job, task);
+                if job.publication == Publication::AwaitingClose && pull_requests::closed(task) {
+                    job.publication = Publication::Pending;
+                }
                 job.updated = id(&task["date_updated"]);
                 job.clickup_listed = Some(true);
                 job.inactive = false;
@@ -321,11 +364,12 @@ impl Api {
         budget: std::time::Duration,
     ) {
         let deadline = std::time::Instant::now() + budget;
-        for j in &mut d.jobs {
+        let (mut awaiting, mut other): (Vec<_>, Vec<_>) = d.jobs.iter_mut().partition(|j| j.phase == Tester);
+        for j in awaiting.drain(..).chain(other.drain(..)) {
             if seen.contains(&j.id) {
                 continue;
             }
-            if j.listed_on_clickup()
+            if (j.listed_on_clickup() || j.phase == Tester && j.publication == Publication::AwaitingClose)
                 && !j.id.is_empty()
                 && j.id.bytes().all(|b| b.is_ascii_alphanumeric())
             {
@@ -343,6 +387,10 @@ impl Api {
                                 || j.cfg.as_ref().is_some_and(|p| j.remote.eq_ignore_ascii_case(&p.done))
                             {
                                 Self::tester_update(j, &task);
+                                if j.cfg.is_none() && j.publication == Publication::AwaitingClose
+                                    && pull_requests::closed(&task) {
+                                    j.publication = Publication::Pending;
+                                }
                             }
                             let updated = id(&task["date_updated"]);
                             if !updated.is_empty() {
@@ -379,6 +427,7 @@ impl Api {
     }
     pub fn evidence(&self, j: &mut Job, include: bool) -> Result<crate::evidence::Blocks> {
         let task = self.remote(j)?;
+        j.qa_files = crate::evidence::qa_files(&task);
         let comments = self.get(&format!("task/{}/comment", j.id))?;
         j.watchers = task["watchers"]
             .as_array()
@@ -530,6 +579,12 @@ impl Api {
             !tester.is_empty() && tester.bytes().all(|b| b.is_ascii_digit()),
             "Thiếu tester ID"
         );
+        let body = if j.qa_question.is_empty() {
+            &j.output
+        } else {
+            safe_context(&j.qa_question)?;
+            &j.qa_question
+        };
         let tag = format!("[THS-{}-{}]", j.start, j.revision);
         let path = format!("task/{}/comment", j.id);
         let comments = self.get(&path)?;
@@ -546,7 +601,7 @@ impl Api {
             );
             j.pending = tag.clone();
             persist(j)?;
-            let r:V=self.req("POST",&path).json(&json!({"comment_text":format!("{tag} {}\nVui lòng trả lời trong luồng này.",j.output),"assignee":tester.parse::<u64>()?,"notify_all":false})).send()?.error_for_status()?.json()?;
+            let r:V=self.req("POST",&path).json(&json!({"comment_text":format!("{tag} {body}\nVui lòng trả lời trong luồng này."),"assignee":tester.parse::<u64>()?,"notify_all":false})).send()?.error_for_status()?.json()?;
             j.question = id(&r["id"])
         }
         ensure!(!j.question.is_empty(), "Không nhận được ID câu hỏi");
@@ -560,13 +615,8 @@ impl Api {
         file: &Path,
         persist: &mut dyn FnMut(&Job) -> Result<()>,
     ) -> Result<()> {
-        let name = if !j.pending.is_empty() {
-            j.pending.clone()
-        } else if j.digest.is_empty() {
-            format!("ths-{}-{}.apk", j.id, j.start)
-        } else {
-            format!("ths-{}-{}-{}.apk", j.id, j.start, j.digest)
-        };
+        let apk_name = delivery_filename(j, "apk");
+        let zip_name = delivery_filename(j, "zip");
         let r = self.remote(j)?;
         if !j.qa_delivery_status.is_empty() && !j.uploaded.is_empty() {
             return self.finish_tester_delivery(j, &r);
@@ -579,32 +629,50 @@ impl Api {
         }
         let existing = r["attachments"]
             .as_array()
-            .ok_or(anyhow::anyhow!("Không xác minh được tệp đính kèm"))?
+            .context("Không xác minh được tệp đính kèm")?
             .iter()
-            .find(|x| x["title"] == name);
-        if let Some(x) = existing {
-            j.uploaded = id(&x["id"])
+            .find(|attachment| {
+                if j.pending.is_empty() {
+                    attachment["title"] == apk_name || attachment["title"] == zip_name
+                } else {
+                    attachment["title"] == j.pending
+                }
+            });
+        if let Some(attachment) = existing {
+            j.uploaded = id(&attachment["id"]);
+            j.upload_zip = id(&attachment["title"]).ends_with(".zip");
         } else {
-            if !j.pending.is_empty() {
-                bail!("Chưa xác định kết quả tải lên. Hãy đối chiếu ClickUp.")
-            }
+            ensure!(j.pending.is_empty(), "Chưa xác định kết quả tải lên. Hãy đối chiếu ClickUp.");
+            let file = file.canonicalize()?;
             ensure!(
-                file.canonicalize()?
-                    .starts_with(crate::engine::work(j).canonicalize()?)
+                file.starts_with(crate::engine::work(j).canonicalize()?)
                     && !j.digest.is_empty()
-                    && apk_digest(file)? == j.digest,
+                    && apk_digest(&file)? == j.digest,
                 "APK thay đổi sau khi build, cần build lại"
             );
-            let part = multipart::Part::file(file)?.file_name(name.clone());
-            j.pending = name;
-            persist(j)?;
-            let v: V = self
-                .req("POST", &format!("task/{}/attachment", j.id))
-                .multipart(multipart::Form::new().part("attachment", part))
-                .send()?
-                .error_for_status()?
-                .json()?;
-            j.uploaded = id(&v["id"])
+            if !j.upload_zip {
+                let part = multipart::Part::file(&file)?.file_name(apk_name.clone());
+                if let Some(attachment) = self.send_attachment(j, &apk_name, part, persist)? {
+                    j.uploaded = attachment;
+                } else {
+                    j.upload_zip = true;
+                    j.log.push("ClickUp trả lỗi 413 khi gửi APK. Đang nén ZIP để gửi lại.".into());
+                    persist(j)?;
+                }
+            }
+            if j.upload_zip {
+                let (archive, apk_size) = zip_apk(&file, &apk_name, &j.digest)?;
+                let zip_size = archive.as_file().metadata()?.len();
+                ensure!(zip_size < apk_size,
+                    "ClickUp trả lỗi 413, ZIP không giúp giảm dung lượng APK. Kiểm tra bộ nhớ còn trống của Workspace.");
+                let part = multipart::Part::reader_with_length(archive.reopen()?, zip_size)
+                    .file_name(zip_name.clone()).mime_str("application/zip")?;
+                j.uploaded = self.send_attachment(j, &zip_name, part, persist)?.with_context(||
+                    format!("ClickUp từ chối cả ZIP ({:.1} MB, mã 413). Kiểm tra dung lượng còn trống của Workspace.",
+                        zip_size as f64 / 1_000_000.0))?;
+                j.log.push(format!("Đã gửi APK dưới dạng ZIP ({:.1} MB). Tester giải nén để cài APK.",
+                    zip_size as f64 / 1_000_000.0));
+            }
         }
         ensure!(!j.uploaded.is_empty(), "Thiếu ID tệp");
         j.pending.clear();
@@ -616,14 +684,176 @@ impl Api {
         Ok(())
     }
 
+    // Only a confirmed 413 permits a second POST. An unknown outcome keeps the pending name.
+    fn send_attachment(
+        &self, j: &mut Job, name: &str, part: multipart::Part,
+        persist: &mut dyn FnMut(&Job) -> Result<()>,
+    ) -> Result<Option<String>> {
+        j.pending = name.to_owned();
+        persist(j)?;
+        let response = self.req("POST", &format!("task/{}/attachment", j.id))
+            .timeout(std::time::Duration::from_secs(600))
+            .multipart(multipart::Form::new().part("attachment", part))
+            .send()
+            .map_err(|error| {
+                if error.is_timeout() {
+                    anyhow::anyhow!("Hết thời gian gửi tệp lên ClickUp. Hãy đối chiếu tệp đính kèm trước khi gửi lại.")
+                } else {
+                    error.into()
+                }
+            })?;
+        if response.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            j.pending.clear();
+            persist(j)?;
+            return Ok(None);
+        }
+        let attachment: V = response.error_for_status()?.json()?;
+        let attachment = id(&attachment["id"]);
+        ensure!(!attachment.is_empty(), "ClickUp chưa xác nhận ID tệp");
+        Ok(Some(attachment))
+    }
+
+    pub fn clean_closed_task_attachments(
+        &self, workspace: &str, job: &mut Job, persist: &mut dyn FnMut(&Job) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(job.phase == Done && matches!(job.attachment_cleanup, AttachmentCleanup::Pending | AttachmentCleanup::Verified),
+            "Task chưa được xác nhận để gỡ tệp.");
+        ensure!(!workspace.is_empty() && workspace.bytes().all(|b| b.is_ascii_digit()),
+            "Thiếu Workspace để gỡ tệp.");
+        ensure!(!job.id.is_empty() && job.id.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "ID task không hợp lệ.");
+        let timeout = std::time::Duration::from_secs(12);
+        let load_task = || self.omitted_task(&job.id, timeout)?.context("Không xác minh được task trên ClickUp.");
+        let validate = |task: &V| -> Result<()> {
+            ensure!(id(&task["team_id"]) == workspace && matches_project(task, &job.list),
+                "Task đã chuyển dự án hoặc Workspace.");
+            ensure!(pull_requests::closed(task), "Task chưa ở trạng thái Closed trên ClickUp.");
+            Ok(())
+        };
+        let task = load_task()?;
+        validate(&task)?;
+        let rows = task["attachments"].as_array().context("Không đọc được danh sách tệp ClickUp.")?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let attachment = id(&row["id"]);
+            if !job.cleanup_all_attachments && attachment != job.uploaded { continue; }
+            ensure!(!attachment.is_empty() && !attachment.starts_with('.')
+                && attachment.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+                "ClickUp trả ID tệp đính kèm không hợp lệ.");
+            if !job.cleanup_all_attachments {
+                let title = id(&row["title"]);
+                ensure!(title == delivery_filename(job, "apk") || title == delivery_filename(job, "zip"),
+                    "Tên tệp trên ClickUp không khớp tệp đã bàn giao.");
+            }
+            if !ids.contains(&attachment) { ids.push(attachment); }
+        }
+        if ids.is_empty() {
+            job.attachment_cleanup = if job.attachment_cleanup == AttachmentCleanup::Verified {
+                AttachmentCleanup::Removed
+            } else {
+                AttachmentCleanup::AlreadyAbsent
+            };
+            return Ok(());
+        }
+        let task_id = job.id.clone();
+        let list = job.list.clone();
+        // Record the receipt before the first delete, including when PR creation succeeds on a later sync.
+        if !job.uploaded.is_empty() && ids.contains(&job.uploaded) {
+            job.verified_delivery_attachment = job.uploaded.clone();
+        }
+        job.attachment_cleanup = AttachmentCleanup::Verified;
+        persist(job)?;
+        for (index, attachment) in ids.iter().enumerate() {
+            if index != 0 {
+                let current = self.omitted_task(&task_id, timeout)?.context("Không xác minh được task trên ClickUp.")?;
+                ensure!(pull_requests::closed(&current) && id(&current["team_id"]) == workspace && matches_project(&current, &list),
+                    "Task đã mở lại hoặc chuyển dự án. Dừng gỡ các tệp còn lại.");
+                if !current["attachments"].as_array().context("Không đọc được danh sách tệp ClickUp.")?
+                    .iter().any(|row| id(&row["id"]) == *attachment) {
+                    continue;
+                }
+            }
+            let response = self.attachment_delete(workspace, attachment).timeout(timeout).send()?;
+            ensure!(matches!(response.status().as_u16(), 204 | 404),
+                "ClickUp chưa gỡ được tệp đính kèm (HTTP {}).", response.status().as_u16());
+        }
+        let after = self.omitted_task(&task_id, timeout)?.context("Không xác minh được task sau khi gỡ tệp.")?;
+        ensure!(id(&after["team_id"]) == workspace && matches_project(&after, &list),
+            "ClickUp trả sai phạm vi task khi kiểm tra tệp đã gỡ.");
+        let rows = after["attachments"].as_array().context("Chưa xác minh được các tệp đã gỡ.")?;
+        let remaining = if job.cleanup_all_attachments {
+            !rows.is_empty()
+        } else {
+            rows.iter().any(|row| id(&row["id"]) == job.uploaded)
+        };
+        ensure!(!remaining, "Task vẫn còn tệp trên ClickUp. Bot sẽ kiểm tra lại khi đồng bộ.");
+        job.attachment_cleanup = AttachmentCleanup::Removed;
+        job.log.push(format!("Đã gỡ {} tệp khỏi ClickUp sau khi task Closed.", ids.len()));
+        Ok(())
+    }
+
+    fn record_closure(j: &mut Job, task: &V) {
+        Self::apply_task_status(j, task);
+        if j.publication == Publication::AwaitingClose {
+            j.publication = Publication::Pending;
+        }
+        if j.attachment_cleanup == AttachmentCleanup::None && j.start > 0 && j.cfg.is_some() {
+            j.cleanup_all_attachments = true;
+            j.attachment_cleanup = AttachmentCleanup::Pending;
+        }
+        j.step(Done);
+    }
+
+    pub(crate) fn handoff_review(&self, j: &mut Job, task: &V) -> Result<()> {
+        ensure!(matches_project(task, &j.list), "Task đã chuyển dự án trên ClickUp");
+        if pull_requests::closed(task) {
+            Self::record_closure(j, task);
+            return Ok(());
+        }
+        ensure!(id(&task["description"]) == j.desc, "Mô tả task đã đổi trước khi bàn giao");
+        let project = j.cfg.as_ref().unwrap();
+        let status = if project.android() {
+            j.workflow.apk_delivery_status()
+        } else {
+            j.workflow.testing_status().filter(|status| !status.eq_ignore_ascii_case(&project.done))
+        }.filter(|_| task["status"]["type"] != "done");
+        let mut update = json!({"time_estimate": j.estimate});
+        if let Some(status) = status {
+            update["status"] = json!(status);
+        }
+        let confirmed = |remote: &V| id(&remote["time_estimate"]) == j.estimate.to_string()
+            && status.is_none_or(|status| id(&remote["status"]["status"]).eq_ignore_ascii_case(status));
+        let result = if confirmed(task) { task.clone() } else { self.write(j, update)? };
+        ensure!(confirmed(&result), "ClickUp chưa xác nhận trạng thái bàn giao hoặc EST");
+        Self::apply_task_status(j, &result);
+        j.original_estimate = j.estimate;
+        if pull_requests::closed(&result) {
+            Self::record_closure(j, &result);
+        } else {
+            j.step(Tester);
+        }
+        Ok(())
+    }
+
     fn finish_tester_delivery(&self, j: &mut Job, remote: &V) -> Result<()> {
         ensure!(matches_project(remote, &j.list), "Task đã chuyển dự án trên ClickUp");
         ensure!(remote["attachments"].as_array().is_some_and(|rows|
             rows.iter().any(|row| id(&row["id"]) == j.uploaded)),
             "ClickUp chưa xác nhận tệp APK đã gửi");
-        if matches!(remote["status"]["type"].as_str(), Some("closed" | "done")) {
+        if pull_requests::closed(remote) {
+            Self::record_closure(j, remote);
+            return Ok(());
+        }
+        let project = j.cfg.as_ref().context("Thiếu cấu hình dự án")?;
+        if let Some(status) = j.workflow.apk_delivery_status() {
+            j.qa_delivery_status = status.to_owned();
+        } else if j.qa_delivery_status.trim().eq_ignore_ascii_case("in review") {
+            j.qa_delivery_status = project.active.clone();
+        }
+        if remote["status"]["type"] == "done"
+            && !id(&remote["status"]["status"]).eq_ignore_ascii_case(&j.qa_delivery_status) {
             Self::apply_task_status(j, remote);
-            j.step(Done);
+            j.step(Tester);
             return Ok(());
         }
         ensure!(hash(&id(&remote["description"])) == hash(&j.desc),
@@ -665,10 +895,39 @@ pub fn reply(v: &V, tester: &str, me: &str) -> Option<String> {
         })
 }
 
-pub fn completed(r: &V, j: &Job, p: &Project) -> bool {
-    id(&r["status"]["status"]).eq_ignore_ascii_case(&p.done)
-        && id(&r["time_estimate"]) == j.estimate.to_string()
+
+fn delivery_filename(job: &Job, extension: &str) -> String {
+    if job.digest.is_empty() {
+        format!("ths-{}-{}.{extension}", job.id, job.start)
+    } else {
+        format!("ths-{}-{}-{}.{extension}", job.id, job.start, job.digest)
+    }
 }
+
+fn zip_apk(file: &Path, name: &str, digest: &str) -> Result<(tempfile::NamedTempFile, u64)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    let mut input = std::fs::File::open(file)?;
+    let mut archive = tempfile::NamedTempFile::new()?;
+    let mut writer = zip::ZipWriter::new(archive.as_file_mut());
+    writer.start_file(name, zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(9)))?;
+    let mut sha = Sha256::new();
+    let mut size = 0;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let len = input.read(&mut buffer)?;
+        if len == 0 { break; }
+        writer.write_all(&buffer[..len])?;
+        sha.update(&buffer[..len]);
+        size += len as u64;
+    }
+    writer.finish()?;
+    ensure!(format!("{:x}", sha.finalize()) == digest, "APK đã đổi trong lúc nén ZIP. Hãy build lại.");
+    Ok((archive, size))
+}
+
 pub fn apk_digest(file: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -766,11 +1025,16 @@ impl Api {
                 j.step(Wait)
             } else {
                 j.uploaded = found;
+                j.upload_zip = j.pending.ends_with(".zip");
                 if j.qa_delivery_status.is_empty() {
                     j.step(if j.cfg.as_ref().is_some_and(Project::device_testing) { Tester } else { Close });
                 }
             }
         } else {
+            if j.phase == Upload && j.pending.ends_with(".apk")
+                && j.error.contains("(413 Request Entity Too Large)") {
+                j.upload_zip = true;
+            }
             j.log
                 .push("Đã kiểm tra ClickUp, người dùng xác nhận chưa gửi. Có thể thử lại.".into());
         }
@@ -821,6 +1085,13 @@ mod simulations {
                 }
                 let mut body = vec![0; len];
                 r.read_exact(&mut body).unwrap();
+                if expected == "POST /task/qascenario/comment" {
+                    let payload: V = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(payload["assignee"], 2);
+                    let message = id(&payload["comment_text"]);
+                    assert!(message.contains("Kết quả mong đợi là gì?"));
+                    assert!(!message.contains("Private diagnostic"));
+                }
                 if expected == "POST /task/brief/comment" {
                     let payload: V = serde_json::from_slice(&body).unwrap();
                     assert_eq!(payload["assignee"], 2);
@@ -832,12 +1103,39 @@ mod simulations {
                     assert!(
                         payload.get("due_date").is_none() && payload.get("due_date_time").is_none()
                     );
+                    if expected == "PUT /task/zipcomplete" {
+                        assert_eq!(payload, json!({"status":"completed","time_estimate":60_000}));
+                    }
                     if expected == "PUT /task/skipqa" {
                         assert_eq!(payload["status"], "Testing");
                         assert!(payload["time_estimate"].as_u64().unwrap() >= 60_000);
                     }
                 }
-                if v.is_null() {
+                if let Some(extension) = v["expected_extension"].as_str() {
+                    let header_end = body.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap();
+                    let headers = String::from_utf8_lossy(&body[..header_end]);
+                    assert!(headers.contains(&format!(".{extension}\"")), "{headers}");
+                    if extension == "zip" {
+                        let end = body.windows(4).rposition(|bytes| bytes == b"\r\n--").unwrap();
+                        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&body[header_end + 4..end])).unwrap();
+                        assert_eq!(archive.len(), 1);
+                        let mut apk = archive.by_index(0).unwrap();
+                        assert!(apk.name().ends_with(".apk"));
+                        let mut bytes = Vec::new();
+                        apk.read_to_end(&mut bytes).unwrap();
+                        assert_eq!(&bytes[..4], b"PK\x03\x04");
+                        assert!(bytes[4..].iter().all(|b| *b == 42));
+                    }
+                }
+                if v["http_status"] == 204 {
+                    write!(s, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+                if v["http_status"] == 413 {
+                    write!(s, "HTTP/1.1 413 Request Entity Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+                if v.is_null() || v["drop_response"] == true {
                     continue;
                 }
                 let body = v.to_string();
@@ -847,11 +1145,190 @@ mod simulations {
         (api, handle)
     }
     #[test]
+    fn upload_retries_with_zip_on_413_and_recovers_a_lost_ack() -> Result<()> {
+        let mut job = Job {
+            id: "zip413".into(), start: now(), phase: Upload,
+            ..Job::default()
+        };
+        let dir = work(&job);
+        fs::create_dir_all(&dir)?;
+        let apk = dir.join("fixture.apk");
+        let mut bytes = b"PK\x03\x04".to_vec();
+        bytes.resize(32_768, 42);
+        fs::write(&apk, bytes)?;
+        job.digest = apk_digest(&apk)?;
+        let name = format!("ths-{}-{}-{}.zip", job.id, job.start, job.digest);
+        let (api, server) = fake(vec![
+            ("GET /task/zip413", json!({"attachments":[]})),
+            ("POST /task/zip413/attachment", json!({"expected_extension":"apk","http_status":413})),
+            ("POST /task/zip413/attachment", json!({"expected_extension":"zip","http_status":413})),
+            ("GET /task/zip413", json!({"attachments":[]})),
+            ("POST /task/zip413/attachment", json!({"expected_extension":"zip","drop_response":true})),
+            ("GET /task/zip413", json!({"attachments":[{"title":name,"id":"zip-1"}]})),
+        ]);
+        let mut checkpoints = Vec::new();
+        let error = api.upload(&mut job, &apk, &mut |job| {
+            checkpoints.push(job.clone());
+            Ok(())
+        }).unwrap_err();
+        assert!(error.to_string().contains("từ chối cả ZIP"));
+        assert!(job.upload_zip && job.pending.is_empty() && job.uploaded.is_empty());
+        assert!(checkpoints.iter().any(|job| job.pending == name));
+        assert!(api.upload(&mut job, &apk, &mut |_| Ok(())).is_err());
+        assert_eq!(job.pending, name);
+        api.reconcile(&mut job)?;
+        assert_eq!(job.uploaded, "zip-1");
+        assert!(job.pending.is_empty() && job.upload_zip);
+        assert_eq!(job.phase, Close);
+        server.join().unwrap();
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_removes_all_task_attachments_after_actual_closure() -> Result<()> {
+        let mut job = Job {
+            id: "cleanup".into(), list: "123".into(), desc: "Original".into(), start: 50,
+            uploaded: "f04b-cafe.zip".into(), phase: Tester, publication: Publication::AwaitingClose,
+            cfg: Some(Project { kind: "android_app".into(), ..Project::default() }),
+            ..Job::default()
+        };
+        let mut task = json!({"id":"cleanup","team_id":"7","list":{"id":"123"},"description":"Original",
+            "status":{"type":"custom","status":"completed"},"attachments":[
+                {"id":"f04b-cafe.zip","title":delivery_filename(&job, "zip")},
+                {"id":"abcd.png","title":"Tester evidence.png"}
+            ]});
+        Api::tester_update(&mut job, &task);
+        assert_eq!(job.attachment_cleanup, AttachmentCleanup::None);
+        task["status"] = json!({"type":"closed","status":"Closed"});
+        Api::tester_update(&mut job, &task);
+        assert_eq!(job.attachment_cleanup, AttachmentCleanup::Pending);
+        assert_eq!(job.publication, Publication::Pending);
+        let mut after_delivery = task.clone();
+        after_delivery["attachments"].as_array_mut().unwrap().remove(0);
+        let mut after = task.clone();
+        after["attachments"] = json!([]);
+        let (api, server) = fake(vec![
+            ("GET /task/cleanup", task),
+            ("DELETE /api/v3/workspaces/7/attachments/f04b-cafe.zip", json!({"http_status":204})),
+            ("GET /task/cleanup", after_delivery),
+            ("DELETE /api/v3/workspaces/7/attachments/abcd.png", json!({"http_status":204})),
+            ("GET /task/cleanup", after.clone()),
+        ]);
+        let mut checkpoint = None;
+        api.clean_closed_task_attachments("7", &mut job, &mut |saved| {
+            checkpoint = Some(saved.clone());
+            Ok(())
+        })?;
+        assert_eq!(job.attachment_cleanup, AttachmentCleanup::Removed);
+        assert!(pull_requests::approved(&job, &after));
+        let mut without_receipt = job.clone();
+        without_receipt.verified_delivery_attachment.clear();
+        assert!(!pull_requests::approved(&without_receipt, &after));
+        let mut saved = checkpoint.unwrap();
+        assert_eq!(saved.attachment_cleanup, AttachmentCleanup::Verified);
+        let (resume, resume_server) = fake(vec![("GET /task/cleanup", after)]);
+        resume.clean_closed_task_attachments("7", &mut saved, &mut |_| panic!("no second delete"))?;
+        assert_eq!(saved.attachment_cleanup, AttachmentCleanup::Removed);
+        server.join().unwrap();
+        resume_server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_skips_reopened_tasks_and_unmatched_attachments() -> Result<()> {
+        let mut job = Job {
+            id: "cleanup".into(), list: "123".into(), start: 50,
+            uploaded: "f04b-cafe.apk".into(), phase: Done, attachment_cleanup: AttachmentCleanup::Pending,
+            ..Job::default()
+        };
+        let mut task = json!({"id":"cleanup","team_id":"7","list":{"id":"123"},
+            "status":{"type":"custom","status":"completed"},"attachments":[
+                {"id":"f04b-cafe.apk","title":"Uploaded by tester.apk"}
+            ]});
+        let (api, server) = fake(vec![("GET /task/cleanup", task.clone())]);
+        assert!(api.clean_closed_task_attachments("7", &mut job, &mut |_| panic!("no delete")).is_err());
+        server.join().unwrap();
+        task["status"] = json!({"type":"closed","status":"Closed"});
+        let (api, server) = fake(vec![("GET /task/cleanup", task)]);
+        assert!(api.clean_closed_task_attachments("7", &mut job, &mut |_| panic!("no delete")).is_err());
+        assert_eq!(job.attachment_cleanup, AttachmentCleanup::Pending);
+        server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_stops_full_cleanup_before_the_next_file() -> Result<()> {
+        let mut job = Job {
+            id: "cleanup".into(), list: "123".into(), start: 50, phase: Done,
+            cleanup_all_attachments: true, attachment_cleanup: AttachmentCleanup::Pending,
+            ..Job::default()
+        };
+        let mut task = json!({"id":"cleanup","team_id":"7","list":{"id":"123"},
+            "status":{"type":"closed","status":"Closed"},"attachments":[
+                {"id":"first.md"},{"id":"second.pdf"}
+            ]});
+        let closed = task.clone();
+        task["status"] = json!({"type":"custom","status":"in progress"});
+        let (api, server) = fake(vec![
+            ("GET /task/cleanup", closed),
+            ("DELETE /api/v3/workspaces/7/attachments/first.md", json!({"http_status":204})),
+            ("GET /task/cleanup", task),
+        ]);
+        let error = api.clean_closed_task_attachments("7", &mut job, &mut |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("Task đã mở lại"));
+        assert_eq!(job.attachment_cleanup, AttachmentCleanup::Verified);
+        server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn delivered_zip_updates_completed_and_waits_for_closed() -> Result<()> {
+        let mut job = Job {
+            id: "zipcomplete".into(), list: "123".into(), desc: "Video GS".into(),
+            phase: Upload, uploaded: "zip-1".into(), upload_zip: true,
+            estimate: 60_000, qa_delivery_status: "in review".into(),
+            publication: Publication::AwaitingClose, cfg: Some(Project::default()),
+            workflow: workflow(&json!({"statuses":[
+                {"type":"custom","status":"in review"},
+                {"type":"custom","status":"completed"},
+                {"type":"closed","status":"Closed"}
+            ]})),
+            ..Job::default()
+        };
+        let mut task = json!({"id":"zipcomplete","list":{"id":"123"},"description":"Video GS",
+            "status":{"type":"custom","status":"in review"},"attachments":[{"id":"zip-1"}]});
+        let completed = json!({"status":{"type":"custom","status":"completed"},"time_estimate":60_000});
+        let (api, server) = fake(vec![
+            ("GET /task/zipcomplete", task.clone()),
+            ("PUT /task/zipcomplete", completed),
+        ]);
+        api.upload(&mut job, Path::new("already uploaded"), &mut |_| Ok(()))?;
+        assert_eq!(job.remote, "completed");
+        assert_eq!(job.qa_delivery_status, "completed");
+        assert_eq!(job.phase, Tester);
+        assert_eq!(job.publication, Publication::AwaitingClose);
+        let mut legacy = job.clone();
+        legacy.qa_delivery_status = "in review".into();
+        let mut feedback = task.clone();
+        feedback["status"] = json!({"type":"custom","status":"completed"});
+        feedback["description"] = json!("Tester yêu cầu sửa tiếp");
+        Api::apply_task_status(&mut legacy, &feedback);
+        Api::tester_update(&mut legacy, &feedback);
+        assert_eq!(legacy.phase, Tech);
+        task["status"] = json!({"type":"closed","status":"Closed"});
+        Api::tester_update(&mut job, &task);
+        assert_eq!(job.publication, Publication::Pending);
+        server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
     fn skipped_qa_upload_resumes_status_and_estimate_without_resending_apk() -> Result<()> {
         let mut job = Job {
             id: "skipqa".into(), list: "123".into(), desc: "Fix cart".into(),
             start: now().saturating_sub(70_000), phase: Check, deadline: 91,
-            workflow: Workflow { active: vec!["in progress".into(), "Testing".into()], done: vec!["Closed".into()] },
+            workflow: Workflow { active: vec!["in progress".into(), "Testing".into()], done: vec!["Closed".into()], ..Workflow::default() },
             cfg: Some(Project { apk_dir: "apk".into(), active: "in progress".into(),
                 done: "Closed".into(), ..Default::default() }),
             ..Default::default()
@@ -1078,6 +1555,38 @@ mod simulations {
         handle.join().unwrap();
     }
     #[test]
+    fn sends_only_the_qa_question_and_routes_tester_reply_to_review() -> Result<()> {
+        let mut job = Job {
+            id: "qascenario".into(), list: "123".into(), owner: "1".into(),
+            start: 1, phase: Question, output: "Private diagnostic".into(),
+            qa_question: "Kết quả mong đợi là gì?".into(),
+            cfg: Some(Project { tester: "2".into(), ..Project::default() }),
+            ..Job::default()
+        };
+        let (api, server) = fake(vec![
+            ("GET /task/qascenario/comment", json!({"comments":[]})),
+            ("POST /task/qascenario/comment", json!({"id":"qa-thread"})),
+            ("GET /user", json!({"user":{"id":1}})),
+            ("GET /team/1/task?assignees[]=1", json!({"tasks":[{"id":"qascenario",
+                "list":{"id":"123"},"status":{"type":"custom","status":"in progress"}}]})),
+            ("GET /comment/qa-thread/reply", json!({"comments":[
+                {"user":{"id":2},"date":"1","comment_text":"GS phải thấy video trong lịch sử."},
+                {"user":{"id":3},"date":"2","comment_text":"Không được dùng trả lời này."}
+            ]})),
+        ]);
+        api.ask(&mut job, &mut |_| Ok(()))?;
+        assert_eq!(job.phase, Wait);
+        let mut data = Data { team: "1".into(), me: "1".into(), jobs: vec![job], ..Data::default() };
+        api.sync(&mut data)?;
+        let job = &data.jobs[0];
+        assert_eq!((job.phase, job.blocked_stage), (Tech, Some(Audit)));
+        assert!(job.verified_reply && job.answer.contains("GS phải thấy video"));
+        assert!(!job.answer.contains("Không được dùng"));
+        server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
     fn lost_comment_ack_does_not_post_twice() {
         let mut p = crate::blank("1");
         p.tester = "2".into();
@@ -1117,6 +1626,7 @@ mod simulations {
         p.apk = "app.apk".into();
         let mut j = Job {
             id: "test".into(),
+            list: "1".into(),
             phase: Upload,
             start: now(),
             estimate: 200,
@@ -1129,17 +1639,17 @@ mod simulations {
         fs::write(&file, b"PK\x03\x04fixture").unwrap();
         j.digest = apk_digest(&file).unwrap();
         let name = format!("ths-test-{}-{}.apk", j.start, j.digest);
-        let attached = json!({"attachments":[{"id":"att","title":name}]});
-        let mut done = attached.clone();
-        done["status"] = json!({"status":"complete"});
-        done["time_estimate"] = json!(200);
+        let attached = json!({"id":"test","list":{"id":"1"},"attachments":[{"id":"att","title":name}]});
+        let mut handoff = attached.clone();
+        handoff["status"] = json!({"type":"custom","status":"Testing"});
+        handoff["time_estimate"] = json!(200);
         let (api, h) = fake(vec![
             ("GET /task/test", json!({"attachments":[]})),
             ("POST /task/test/attachment", V::Null),
             ("GET /task/test", attached.clone()),
             ("GET /task/test", attached),
             ("PUT /task/test", V::Null),
-            ("GET /task/test", done),
+            ("GET /task/test", handoff.clone()),
         ]);
         let mut saved = None;
         assert!(run(&mut j, &api, &mut |job| {
@@ -1152,7 +1662,18 @@ mod simulations {
         assert_eq!(restored.phase, Close);
         assert!(run(&mut restored, &api, &mut |_| panic!()).is_err());
         run(&mut restored, &api, &mut |_| panic!()).unwrap();
+        assert_eq!(restored.phase, Tester);
+        assert_eq!(restored.publication, Publication::AwaitingClose);
+        handoff["status"] = json!({"type":"done","status":"Done"});
+        Api::tester_update(&mut restored, &handoff);
+        assert_eq!(restored.phase, Tester);
+        handoff["status"] = json!({"type":"closed","status":"Closed"});
+        Api::tester_update(&mut restored, &handoff);
         assert_eq!(restored.phase, Done);
+        assert_eq!(restored.publication, Publication::Pending);
+        assert!(pull_requests::approved(&restored, &handoff));
+        handoff["description"] = json!("Yêu cầu vừa thay đổi");
+        assert!(!pull_requests::approved(&restored, &handoff));
         h.join().unwrap();
         fs::remove_dir_all(dir).unwrap()
     }
@@ -1206,7 +1727,7 @@ mod integration {
         assert!(p.md.is_empty() && p.active.is_empty() && p.done.is_empty() && p.tester.is_empty());
         let (api, h) = super::simulations::fake(vec![(
             "GET /list/123",
-            json!({"statuses":[{"type":"custom","status":"in progress"},{"type":"closed","status":"complete"}]}),
+            json!({"statuses":[{"type":"custom","status":"in progress"},{"type":"custom","status":"Testing"},{"type":"closed","status":"complete"}]}),
         )]);
         let w = api.workflow(&json!({"list":{"id":"123"}})).unwrap();
         (p.active, p.done) = w.choose(&TaskOptions::default()).unwrap();
@@ -1220,21 +1741,49 @@ case "$input" in
   *build_apk*)
     mkdir -p "bin/debug"
     printf 'manifest' > AndroidManifest.xml
-    /usr/bin/zip -q "bin/debug/mobile-v2.apk" AndroidManifest.xml || exit 1
+    if test -f bin/debug/mobile-v2.apk; then
+      printf 'delivery' > AndroidManifest.xml
+    fi
+    /usr/bin/zip -q "bin/debug/next.apk" AndroidManifest.xml || exit 1
+    mv "bin/debug/next.apk" "bin/debug/mobile-v2.apk"
     echo '{"status":"built","message":"OK"}'
+    exit 0;;
+  *"Independently review the changes"*)
+    grep -Fq 'fn payment() { /* tested */ }' cart.rs || exit 1
+    echo '{"passed":true,"message":"Review confirmed the payment change"}'
+    exit 0;;
+  *"Run only focused tests"*)
+    case "$input" in *'"serial":"qa-online"'*) ;; *) exit 1;; esac
+    test -f device-installed || exit 1
+    echo '{"passed":true,"message":"QA verified the fixture","goals":[{"goal":"Apply the payment change","passed":true,"evidence":"The test fixture showed the updated payment result"}],"device_result":{"serial":"qa-online","steps":"Opened payment screen","observed":"Updated payment result displayed"}}'
     exit 0;;
 esac
 echo 'fn payment() { /* tested */ }' > cart.rs
-echo '{"message":"OK","status":"review","reviewed":true,"tests_passed":true}'
+echo '{"message":"Implementation complete","status":"implemented"}'
 "#,
         )
         .unwrap();
         fs::set_permissions(&p.agent, fs::Permissions::from_mode(0o700)).unwrap();
         p.apk_dir = "bin".into();
+        p.android_devices = "qa-offline, qa-online".into();
+        let adb = root.join("adb");
+        fs::write(&adb, r#"#!/bin/sh
+case "$*" in
+  "devices -l") printf 'List of devices attached\nqa-offline offline\nqa-online device model:Fixture_Pixel\nunused device\n';;
+  "-s qa-online shell getprop sys.boot_completed") echo 1;;
+  "-s qa-online install -r "*) touch "${5%/bin/debug/mobile-v2.apk}/device-installed"; echo Success;;
+  *) exit 1;;
+esac
+"#).unwrap();
+        fs::set_permissions(&adb, fs::Permissions::from_mode(0o700)).unwrap();
+        p.adb_path = adb.display().to_string();
+        assert!(crate::android::select_device(&p, "qa-offline").unwrap_err().to_string().contains("offline"));
+        assert!(crate::android::select_device(&p, "unused").is_err());
         let mut j = Job {
             id: "abc".into(),
             list: p.id.clone(),
             desc: "payment".into(),
+            workflow: w,
             ..Default::default()
         };
         j.analyze(&p).unwrap();
@@ -1249,7 +1798,9 @@ echo '{"message":"OK","status":"review","reviewed":true,"tests_passed":true}'
         run(&mut j, &api, &mut |_| Ok(())).unwrap();
         assert_eq!(j.phase, Run);
         run(&mut j, &api, &mut |_| Ok(())).unwrap();
-        assert_eq!(j.phase, Review);
+        assert_eq!(j.phase, AwaitChecks);
+        assert!(j.finish().is_err());
+        assert!(!work(&j).join("bin").exists());
         h.join().unwrap();
         assert_eq!(
             fs::read_to_string(root.join("cart.rs")).unwrap(),
@@ -1258,23 +1809,29 @@ echo '{"message":"OK","status":"review","reviewed":true,"tests_passed":true}'
         assert!(fs::read_to_string(work(&j).join("cart.rs"))
             .unwrap()
             .contains("tested"));
+        j.step(Audit);
+        run(&mut j, &api, &mut |_| Ok(())).unwrap();
+        assert_eq!(j.phase, Check);
+        assert!(j.output.contains("Review confirmed the payment change"));
+        run(&mut j, &api, &mut |_| Ok(())).unwrap();
+        assert_eq!(j.phase, Review);
+        assert!(j.output.contains("QA verified the fixture"));
         j.finish().unwrap();
         run(&mut j, &api, &mut |_| Ok(())).unwrap();
         assert_eq!(j.phase, Upload);
         assert_eq!(j.cfg.as_ref().unwrap().apk, "bin/debug/mobile-v2.apk");
         let (api, h) = super::simulations::fake(vec![
-            ("GET /task/abc", json!({"attachments":[]})),
+            ("GET /task/abc", json!({"list":{"id":"123"},"description":"payment","attachments":[]})),
             ("POST /task/abc/attachment", json!({"id":"apk"})),
-            ("GET /task/abc", json!({"attachments":[{"id":"apk"}]})),
+            ("GET /task/abc", json!({"list":{"id":"123"},"description":"payment","attachments":[{"id":"apk"}]})),
             (
                 "PUT /task/abc",
-                json!({"status":{"status":"complete"},"due_date":"999","time_estimate":j.estimate}),
+                json!({"status":{"status":"Testing"},"due_date":"999","time_estimate":j.estimate}),
             ),
         ]);
         run(&mut j, &api, &mut |_| Ok(())).unwrap();
-        assert_eq!(j.phase, Close);
-        run(&mut j, &api, &mut |_| Ok(())).unwrap();
-        assert_eq!(j.phase, Done);
+        assert_eq!(j.phase, Tester);
+        assert_eq!(j.remote, "Testing");
         h.join().unwrap();
         fs::remove_dir_all(work(&j)).unwrap();
         fs::remove_dir_all(root).unwrap();
@@ -1367,7 +1924,11 @@ fn workflow(list: &V) -> Workflow {
         }
         match status["type"].as_str() {
             Some("custom" | "active") => w.active.push(name),
-            Some("closed" | "done") => w.done.push(name),
+            Some("done") => {
+                w.non_closed_done.push(name.clone());
+                w.done.push(name);
+            }
+            Some("closed") => w.done.push(name),
             _ => (),
         }
     }
@@ -1404,6 +1965,11 @@ fn per_task_workflow_and_tester() {
         w.choose(&TaskOptions::default()).unwrap(),
         ("Đang làm".into(), "Complete".into())
     );
+    assert_eq!(w.apk_delivery_status(), None);
+    let completed = workflow(&json!({"statuses":[
+        {"type":"done","status":"Completed"},{"type":"closed","status":"Complete"}
+    ]}));
+    assert_eq!(completed.apk_delivery_status(), Some("Completed"));
     assert!(w
         .choose(&TaskOptions {
             active: "stale".into(),

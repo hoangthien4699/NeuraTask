@@ -129,6 +129,8 @@ Phân tích và lập trình lưu ID riêng cho từng task. Phân tích chuyể
 3. Bot đọc lại nhánh Git khi bắt đầu task và tạo worktree từ commit của nhánh đó. Agent tự đọc tài liệu và mã trong worktree. Thay đổi chưa commit ở thư mục gốc không đi theo worktree.
 4. **Lưu liên kết** kích hoạt phân tích các task phù hợp đang chờ. Chọn **Danh sách Task** để xem báo cáo hoặc lọc **Cần tôi xử lý**. Đồng bộ chi tiết khoảng 2 phút một lần khi rảnh hoặc sớm hơn khi phát hiện cập nhật. Khi mất kết nối, kiểm tra thời điểm đồng bộ thành công tại chân cửa sổ.
 
+Trên macOS, token ClickUp được lấy từ Keychain một lần cho mỗi phiên NeuraTask. Nếu bạn từ chối hộp thoại, bấm **Đồng bộ** để thử lại. Bản build ký ad hoc có thể khiến macOS hỏi lại sau khi cập nhật. `package-macos.sh` tự dùng danh tính ký cục bộ nếu tệp `~/Library/Application Support/TaskBotTHS/macos-signing-identity` chứa dấu vân tay SHA-1 của chứng chỉ trong Keychain. Có thể đặt `NEURATASK_CODESIGN_IDENTITY` để dùng danh tính khác. Chứng chỉ tự ký dùng cho bản build trên máy đã cấu hình. Nếu phát hành cho máy khác, dùng danh tính Developer ID và quy trình công chứng của Apple.
+
 ### Tester và trạng thái từng task
 
 Bot lấy các trạng thái từ List hiện tại của task. Chọn **Xem trạng thái ClickUp** để chọn riêng trạng thái bắt đầu và hoàn tất. Nếu không xác định được cặp trạng thái rõ ràng, bot dừng trước khi chạy và yêu cầu chọn. Bot không sửa deadline.
@@ -137,13 +139,17 @@ Khi gửi câu hỏi, bot dùng trường người dùng Tester, QA hoặc Ngư�
 
 ## Build APK bằng Agent
 
-Trong **Liên kết dự án → Nâng cao**, bật **Dự án Android có build và gửi APK**. Chọn thư mục đầu ra bên trong kho Git. Ví dụ, Android thường dùng `app/build/outputs/apk/debug` và Flutter dùng `build/app/outputs/flutter-apk`. Nhập mã thiết bị từ `adb devices`. Nếu NeuraTask không tìm thấy ADB qua Android SDK hoặc PATH, nhập đường dẫn đầy đủ đến tệp thực thi. Bấm **Kiểm tra kết nối thiết bị** rồi lưu liên kết.
+Trong **Liên kết dự án → Nâng cao**, bật **Dự án Android có build và gửi APK**. Chọn thư mục đầu ra bên trong kho Git. Ví dụ, Android thường dùng `app/build/outputs/apk/debug` và Flutter dùng `build/app/outputs/flutter-apk`. Bấm **Quét ADB** và thêm các máy được dùng để QA, hoặc nhập các serial cách nhau bằng dấu phẩy. Với thiết bị đã ghép đôi qua Wi-Fi, nhập IP và cổng kết nối rồi bấm **Kết nối Wi-Fi**. Có thể lọc chỉ hiện các máy đã kết nối. Nếu app cần đường dẫn ADB riêng, nhập đường dẫn đầy đủ đến tệp thực thi. Lưu liên kết để áp dụng danh sách.
 
 Khi bạn bật **Tự thực thi task đã phân tích rõ**, lần đồng bộ có thể khởi chạy task đủ căn cứ. Nếu phân tích còn thiếu thông tin hoặc workflow ClickUp chưa rõ, task cần xử lý trước khi chạy. Với task “làm giống vai trò khác”, Agent tìm luồng gốc trong mã nguồn và đối chiếu phần dùng lại cùng quyền của vai trò đích.
 
-Agent build bản đầu trong worktree và NeuraTask cài bản đó lên thiết bị đã chọn. QA báo thao tác và kết quả quan sát trên thiết bị. Khi QA đạt, Agent build một APK mới để gửi tester. Sau khi ClickUp xác nhận tệp, task chuyển sang **Chờ tester kiểm tra APK**. Khi tester đóng task trên ClickUp, NeuraTask ghi nhận hoàn tất. Nếu task ở trạng thái đang làm và có mô tả mới, NeuraTask chờ chỉ thị hoặc tiếp tục tự động theo tùy chọn dự án. Vòng sửa tiếp tục trên cùng worktree.
+Ở bước **Review & QA**, chọn một máy trong mục **Thiết bị QA** hoặc để app tự chọn. Tự chọn lấy máy đầu tiên đã kết nối và khởi động xong theo thứ tự trong danh sách dự án. Khi bạn chỉ định một máy, QA chờ xử lý nếu máy đó chưa sẵn sàng. Agent build bản kiểm thử trong worktree, NeuraTask cài APK bằng đúng serial và Agent QA mở ứng dụng, thực hiện từng tình huống trong mô tả rồi đối chiếu kết quả quan sát với yêu cầu. Khi QA đạt, Agent build một APK mới để gửi tester. Sau khi ClickUp xác nhận tệp, task chuyển sang **Chờ tester xác nhận**. Khi tester chuyển task sang **Closed** trên ClickUp, NeuraTask kiểm tra nhánh task để tạo PR. Nếu task có yêu cầu sửa mới, vòng sửa tiếp tục trên cùng worktree.
 
-Nếu Review hoặc QA chưa đạt, xem báo cáo rồi chọn **Sửa tiếp** hoặc **Build APK khi QA chưa đạt**. Gửi APK trong trường hợp này cần xác nhận và được ghi vào nhật ký. Sau khi ClickUp xác nhận APK, app cập nhật EST và chuyển task sang trạng thái kiểm thử của List. Nếu List thiếu trạng thái phù hợp, app dùng trạng thái đang làm. Task tiếp tục chờ tester xác nhận.
+Trong chi tiết task, tab **Kịch bản QA** chọn kịch bản từ tệp đính kèm trên ClickUp. Nếu chỉ có một tệp phù hợp, NeuraTask có thể tự chọn. Agent Review đọc tệp để lập các ca với bước thực hiện và kết quả mong đợi. Agent QA đọc lại đúng phiên bản tệp, ghi bằng chứng cho mỗi ca và dừng để làm rõ nếu kịch bản còn thiếu. Có thể nhập ghi chú bổ sung tại đây. Khi có điểm chỉ tester mới xác nhận được, bot soạn câu hỏi để bạn duyệt rồi chạy lại Review & QA sau khi có câu trả lời. Tệp văn bản UTF-8, PDF, ảnh, Word và Excel được hỗ trợ với giới hạn tải 4 MB mỗi tệp.
+
+Khi dùng Claude CLI, NeuraTask cấp quyền theo lượt chạy cho các lệnh Gradle `assemble…`, Flutter `build apk` và thao tác ADB cơ bản trên thiết bị QA đã chọn. Claude vẫn áp dụng các quy tắc hỏi quyền hoặc từ chối đã cấu hình. Thiết bị phải cấp quyền gỡ lỗi ADB trước khi dùng.
+
+Nếu Review hoặc QA chưa đạt, xem báo cáo rồi chọn **Sửa tiếp** hoặc **Build APK khi QA chưa đạt**. Gửi APK trong trường hợp này cần xác nhận và được ghi vào nhật ký. Sau khi ClickUp xác nhận APK hoặc ZIP, app cập nhật EST và ưu tiên trạng thái **Complete/Completed** của List. Nếu List thiếu trạng thái này, app dùng trạng thái kiểm thử phù hợp hoặc trạng thái đang làm. Task tiếp tục chờ tester xác nhận.
 
 CLI tùy chỉnh nhận `action=build_apk`, `apk_dir`, `id`, `purpose`, `instruction` và trả `status` cùng `message`. Kết quả QA cần có `goals` gồm từng `goal`, `passed` và `evidence`. QA trên thiết bị trả thêm `device_result` với `serial`, `steps` và `observed`. NeuraTask kiểm tra APK mới, AndroidManifest.xml và SHA-256 trước khi gửi.
 
@@ -184,8 +190,16 @@ Khi phân tích xong task thuộc dự án đã liên kết, NeuraTask hiện k�
 - **Thông tin bổ sung của tôi** cho phép nhập nhiều dòng trước khi thực thi. **Lưu riêng** lưu vào SQLite trên máy. **Lưu và phân tích lại** lưu trước rồi phân tích với thông tin mới. Nếu phân tích lỗi, ghi chú vẫn còn. Khi dùng Claude, ghi chú được truyền cho Agent. NeuraTask không nối nội dung này vào mô tả ClickUp. Khi Agent đặt câu hỏi, nhập câu trả lời riêng và chọn **Trả lời Agent và tiếp tục** để tiếp tục phiên thay vì gửi câu hỏi lên ClickUp.
 - **Thực thi** giữ nguyên hạn ClickUp, tạo worktree, yêu cầu ClickUp xác nhận trạng thái rồi khởi chạy CLI. CLI nhận mô tả, ghi chú, báo cáo, tên vai trò, các bình luận đã lọc và tệp được hỗ trợ khi dùng Claude CLI. Claude Code chạy ở chế độ acceptEdits. CLI có thể dùng dịch vụ bên ngoài. Chỉ cấu hình dự án và lệnh tin cậy.
 - **Chờ kỹ thuật** nhận chỉ thị trực tiếp. **Duyệt câu hỏi** cho phép xem nội dung trước khi gửi. Chỉ nhận phản hồi từ ID tester đúng luồng. Mặc định cần xác nhận thủ công. Tùy chọn tự tiếp tục áp dụng khi đồng bộ định kỳ hoặc nhấn Đồng bộ.
-- Khi CLI báo đã test và review, ứng dụng chạy thêm bộ test cho từng vai trò đã lưu. Không cấu hình vai trò thì chỉ có kết quả tự báo cáo của CLI. Xem diff tại worktree, kiểm tra bằng chứng test rồi **Hoàn tất** hoặc **Yêu cầu sửa tiếp**. Không tự merge, push hay xóa worktree.
-- Với Android, chỉ đóng task sau khi build tệp mới và xác nhận ID đính kèm. Quy tắc ước lượng nội bộ hiện dùng mặc định thử nghiệm, chưa có bộ quy tắc riêng từng dự án.
+- Khi CLI báo đã test và review, ứng dụng chạy thêm bộ test cho từng vai trò đã lưu. Không cấu hình vai trò thì chỉ có kết quả tự báo cáo của CLI. Xem diff tại worktree, kiểm tra bằng chứng test rồi **Bàn giao tester**, **Build và gửi APK** hoặc **Yêu cầu sửa tiếp**, tùy giai đoạn.
+- Với Android, bot bàn giao sau khi build tệp mới và xác nhận ID đính kèm; tester đóng task trên ClickUp. Quy tắc ước lượng nội bộ hiện dùng mặc định thử nghiệm, chưa có bộ quy tắc riêng từng dự án.
+
+Khi ClickUp xác nhận **Closed** sau bàn giao, NeuraTask chuyển toàn bộ tệp trong mục đính kèm của task vào Thùng rác ClickUp để giải phóng dung lượng. Bot lưu ID bản đã bàn giao trước khi dọn để giữ căn cứ cho PR. Nếu ClickUp chưa xác nhận đã dọn hết, bot kiểm tra lại khi đồng bộ.
+
+## Pull request sau khi tester đóng task
+
+Khi ClickUp xác nhận **Closed**, NeuraTask so sánh worktree với phiên bản đã bàn giao. Nếu nhánh task thực sự có thay đổi, bot commit, push nhánh task và tạo PR nháp vào nhánh gốc. **Mở PR** có trong chi tiết task và thông báo. Trên Bitbucket hoặc GitHub, bạn có thể xem thay đổi, đánh dấu PR sẵn sàng rồi merge. Nếu Git hoặc dịch vụ PR trả lỗi, xem chi tiết trong task rồi chọn **Thử lại tạo PR** sau khi xử lý. APK được bàn giao trước khi dùng phiên bản này có thể thiếu thông tin để xác minh mã nguồn.
+
+Git sử dụng quyền fetch và push đã cấu hình cho `origin`. NeuraTask thử lấy token PR từ trình quản lý thông tin đăng nhập Git. Với Bitbucket Cloud, có thể lưu API token có quyền đọc và tạo PR tại **Liên kết dự án → Nâng cao → Pull request Bitbucket**. Token được lưu trong kho bảo mật hệ điều hành. Khi chạy app từ terminal, có thể cấu hình `NEURATASK_BITBUCKET_TOKEN` cho Bitbucket hoặc `GH_TOKEN` / `GITHUB_TOKEN` cho GitHub.
 
 ## Khôi phục
 

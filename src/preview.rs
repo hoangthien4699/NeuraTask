@@ -182,8 +182,9 @@ fn preview() {
         (308., TaskTab::Overview),
         (400., TaskTab::Analysis),
         (480., TaskTab::Notes),
-        (554., TaskTab::ClickUp),
-        (632., TaskTab::History),
+        (554., TaskTab::QaScenario),
+        (638., TaskTab::ClickUp),
+        (708., TaskTab::History),
     ] {
         let result = click_test_view(&a, x, 194.);
         assert!(
@@ -1104,10 +1105,15 @@ fn analysis_notifications_and_quick_run() {
 fn task_progress_follows_the_worker_handoff_to_review_and_qa() {
     let (worker, states) = mpsc::channel();
     let (events, progress) = mpsc::channel();
-    let mut app = empty(mpsc::channel().0, states);
+    let (commands, work) = mpsc::channel();
+    let mut app = empty(commands, states);
     app.events = progress;
     app.benchmark = true;
-    let mut job = Job { id: "stage".into(), start: 1, phase: Run, ..Default::default() };
+    let mut job = Job {
+        id: "stage".into(), title: "Kiểm thử luồng thanh toán".into(), start: 1,
+        phase: Run, cfg: Some(Project { apk_dir: "apk".into(), ..Default::default() }),
+        ..Default::default()
+    };
     app.data.jobs.push(job.clone());
 
     let coding = analysis::Activity::for_execution(&job, agents::STAGES[agents::CODE]);
@@ -1115,6 +1121,23 @@ fn task_progress_follows_the_worker_handoff_to_review_and_qa() {
     poll_background(&mut app);
     assert_eq!(task_step(&app.data.jobs[0]), 2);
     assert!(app.activity.as_ref().unwrap().applies_to(&app.data.jobs[0]));
+
+    job.step(AwaitChecks);
+    worker.send((Data { jobs: vec![job.clone()], ..Default::default() }, String::new(), false)).unwrap();
+    poll_background(&mut app);
+    assert_eq!(task_step(&app.data.jobs[0]), 3);
+    assert!(app.activity.is_none() && !app.busy);
+    assert!(work.try_recv().is_err());
+    app.benchmark = false;
+    let messages = click_test_content(view(&app), app.size, 1035., 718.);
+    assert!(matches!(messages.as_slice(), [Msg::Go(Action::Act(id, revision, ..))]
+        if id == &job.id && *revision == job.revision), "{messages:?}");
+    for message in messages {
+        let _ = dispatch(&mut app, message);
+    }
+    assert!(matches!(work.try_recv(), Ok(Action::Act(id, revision, ..))
+        if id == job.id && revision == job.revision));
+    app.benchmark = true;
 
     job.step(Audit);
     worker.send((Data { jobs: vec![job.clone()], ..Default::default() }, String::new(), true)).unwrap();
@@ -1159,4 +1182,32 @@ fn analysis_notifications_only_for_fresh_results() {
     data.jobs[0].inactive = false;
     data.jobs[0].error = "Lỗi".into();
     assert_eq!(pet.analysis_results(&Data::default(), &data, false), 0);
+}
+
+#[test]
+fn ready_pull_request_alert_opens_the_right_task_link() {
+    use crate::pull_requests::Publication;
+    let old = Data {
+        team: "1".into(),
+        me: "2".into(),
+        jobs: vec![Job { id: "abc".into(), title: "Kiểm tra APK".into(),
+            publication: Publication::Pending, phase: Done, ..Job::default() }],
+        ..Data::default()
+    };
+    let mut new = old.clone();
+    new.jobs[0].publication = Publication::Ready("https://bitbucket.org/team/mobile/pull-requests/33".into());
+    let mut pet = pet::Pet::default();
+    assert_eq!(pet.pull_request_results(&old, &new), 1);
+    assert_eq!(pet.pull_request_results(&new, &new), 0);
+    let alert = &pet.alerts[0];
+    assert_eq!(alert.message(), "PR sẵn sàng để review");
+    for compact in [true, false] {
+        let opens_pr = [12., 20., 28., 36., 44.].into_iter().any(|y| {
+            [240., 260., 280.].into_iter().any(|x| {
+                let messages = click_test_content(pet::notice(alert, compact), iced::Size::new(300., 100.), x, y);
+                matches!(messages.as_slice(), [Msg::OpenPullRequest(id)] if id == "abc")
+            })
+        });
+        assert!(opens_pr, "No clickable PR button in the compact={compact} alert");
+    }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::pull_requests::Publication;
 
 const INTERVAL: Duration = Duration::from_secs(15);
 
@@ -55,8 +56,9 @@ impl Watch {
                         let changes = pet.sync(&previous, &snapshot);
                         self.needs_import |= changes > 0 || snapshot.jobs.iter().any(|observed| {
                             data.jobs.iter().any(|job| job.id == observed.id
-                                && job.phase == Tester && observed.clickup_listed == Some(true)
-                                && job.desc != observed.desc && observed.phase == Tester)
+                                && job.phase == Tester && observed.phase == Tester
+                                && (job.publication == Publication::AwaitingClose && observed.publication == Publication::Pending
+                                    || observed.clickup_listed == Some(true) && job.desc != observed.desc))
                         });
                         if self.trace {
                             let received = now();
@@ -101,8 +103,18 @@ impl Watch {
         {
             return;
         }
-        let baseline = self.snapshot.get_or_insert_with(|| snapshot_from(data));
-        self.pending = self.requests.send(baseline.clone()).is_ok();
+        let mut baseline = self.snapshot.get_or_insert_with(|| snapshot_from(data)).clone();
+        for observed in &mut baseline.jobs {
+            if let Some(job) = data.jobs.iter().find(|job| job.id == observed.id) {
+                observed.phase = job.phase;
+                observed.publication = if job.publication == Publication::AwaitingClose {
+                    Publication::AwaitingClose
+                } else {
+                    Publication::None
+                };
+            }
+        }
+        self.pending = self.requests.send(baseline).is_ok();
         self.next = Instant::now() + INTERVAL;
         if self.trace && self.pending {
             eprintln!("watch request_ms={}", now());
@@ -129,6 +141,11 @@ fn snapshot_from(data: &Data) -> Data {
                 updated: job.updated.clone(),
                 desc: job.desc.clone(),
                 phase: job.phase,
+                publication: if job.publication == Publication::AwaitingClose {
+                    Publication::AwaitingClose
+                } else {
+                    Publication::None
+                },
                 deadline: job.deadline,
                 inactive: job.inactive,
                 clickup_listed: Some(job.listed_on_clickup()),

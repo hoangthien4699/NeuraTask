@@ -10,6 +10,8 @@ pub enum Change {
     Status(String),
     Details,
     Reply,
+    PullRequest,
+    PullRequestFailed,
     Unlisted,
     Updated,
 }
@@ -44,6 +46,8 @@ impl Alert {
             Change::Status(status) => format!("Đã chuyển sang {status}"),
             Change::Details => "Đã thay đổi thông tin task".into(),
             Change::Reply => "Tester đã phản hồi".into(),
+            Change::PullRequest => "PR sẵn sàng để review".into(),
+            Change::PullRequestFailed => "Chưa tạo được PR".into(),
             Change::Unlisted => "Không còn trong danh sách task mở được giao".into(),
             Change::Updated => "Đã cập nhật trên ClickUp".into(),
         }
@@ -236,6 +240,26 @@ impl Pet {
         count
     }
 
+    pub fn pull_request_results(&mut self, old: &Data, new: &Data) -> usize {
+        use crate::pull_requests::Publication;
+        if old.team != new.team || old.me != new.me {
+            return 0;
+        }
+        let alerts = new.jobs.iter().filter_map(|job| {
+            let previous = old.jobs.iter().find(|before| before.id == job.id)?;
+            if previous.publication == job.publication {
+                return None;
+            }
+            let change = match job.publication {
+                Publication::Ready(_) => Change::PullRequest,
+                Publication::Failed(_) => Change::PullRequestFailed,
+                _ => return None,
+            };
+            Some(Alert::new(job.id.clone(), change, job.title.clone(), group_title(job, new)))
+        }).collect();
+        self.add_alerts(alerts)
+    }
+
     pub fn announce(&mut self, count: usize) {
         if count == 0 {
             return;
@@ -407,7 +431,7 @@ pub fn notice(alert: &Alert, compact: bool) -> Element<'_, Msg> {
     } else {
         steel()
     };
-    button(
+    let task = button(
         column![
             text(heading)
                 .size(if compact { 12 } else { 14 })
@@ -423,8 +447,17 @@ pub fn notice(alert: &Alert, compact: bool) -> Element<'_, Msg> {
     .padding([8, 10])
     .width(Fill)
     .style(if compact { button::text } else { style::ghost })
-    .on_press(Msg::PetRead(alert.id.clone(), Some(alert.key)))
-    .into()
+    .on_press(Msg::PetRead(alert.id.clone(), Some(alert.key)));
+    if alert.change == Change::PullRequest {
+        row![
+            task,
+            button(text("Mở PR ↗").size(12).font(BOLD))
+                .padding([4, 8]).style(style::main_button)
+                .on_press(Msg::OpenPullRequest(alert.id.clone()))
+        ].spacing(4).width(Fill).align_y(iced::Center).into()
+    } else {
+        task.into()
+    }
 }
 pub fn quick_action(a: &App, alert: &Alert) -> Option<Action> {
     let Change::Analyzed { revision, question: None, already_implemented: false } = &alert.change else { return None };

@@ -151,9 +151,9 @@ pub fn inspect(
             "rule":{"type":"string"},"basis":{"type":"string","enum":["explicit","source","unresolved"]},
             "path":{"type":"string"},"excerpt":{"type":"string"},"question":{"type":"string"}
         },"required":["rule","basis","path","excerpt","question"]}},
-        "ready":{"type":"boolean"},"already_implemented":{"type":"boolean"},"report":{"type":"string"},"tester_summary":{"type":"string"},
+        "ready":{"type":"boolean"},"already_implemented":{"type":"boolean"},"report":{"type":"string"},"implementation_plan":{"type":"string"},"tester_summary":{"type":"string"},
         "questions":{"type":"array","maxItems":1,"items":{"type":"string"}}
-    },"required":["intent","current","outcome","background","business_rules","ready","already_implemented","report","tester_summary","questions"]});
+    },"required":["intent","current","outcome","background","business_rules","ready","already_implemented","report","implementation_plan","tester_summary","questions"]});
     let data = task_input(j, context);
     let profile = &p.agents.profiles[crate::agents::ANALYZE];
     live.detail = format!("{} · {} · Chỉ đọc dự án", profile.role, profile.model);
@@ -163,7 +163,7 @@ pub fn inspect(
         command.args(["--resume", previous]);
     }
     let prompt = format!("{}\n{DECISION}\n{REPOSITORY_GUIDE}\n{REFERENCE_FLOW}
-Write in Vietnamese. Summarize current behavior in current, confirmed target in outcome and examples in background. Classify intent as clear, missing or conflicting. In business_rules always list at least the requested change and separately every necessary business decision. Use explicit only for a stated requirement, source only for a verified rule with a repository-relative source file path and short exact non-secret code excerpt supporting it. Otherwise use unresolved and give a concrete business question ending with ? in question. Use empty strings for inapplicable fields. No hidden assumptions in report. Set ready=true and questions=[] only for clear intent and zero unresolved decisions. Otherwise set ready=false and put the single most important unanswered question in questions. Set already_implemented=true only if the linked source already satisfies the entire confirmed target and no code changes are needed. For that result, keep ready=true, cite at least one exact source excerpt in business_rules that shows the existing implementation, and explain how it meets the target. Otherwise set already_implemented=false. In report explain evidence, scope, approach and focused verification or blockers. tester_summary is one neutral sentence. Never expose code, paths, secrets, private notes, chat, internal reasoning or logs in tester-facing fields.", profile.prompt()?);
+Write in Vietnamese. Summarize current behavior in current, confirmed target in outcome and examples in background. Classify intent as clear, missing or conflicting. In business_rules always list at least the requested change and separately every necessary business decision. Use explicit only for a stated requirement, source only for a verified rule with a repository-relative source file path and short exact non-secret code excerpt supporting it. Otherwise use unresolved and give a concrete business question ending with ? in question. Use empty strings for inapplicable fields. No hidden assumptions in report. Set ready=true and questions=[] only for clear intent and zero unresolved decisions. Otherwise set ready=false and put the single most important unanswered question in questions. Set already_implemented=true only if the linked source already satisfies the entire confirmed target and no code changes are needed. For that result, keep ready=true, cite at least one exact source excerpt in business_rules that shows the existing implementation, and explain how it meets the target. Otherwise set already_implemented=false. In report explain evidence, scope and blockers. In implementation_plan write a numbered Markdown plan to implement the confirmed requirements, tied to the source entry points, constraints and dependencies you actually found. If already implemented or blocked, leave implementation_plan empty. tester_summary is one neutral sentence. Never expose code, paths, secrets, private notes, chat, internal reasoning or logs in tester-facing fields.", profile.prompt()?);
     command.args([
         "-p",
         "--json-schema",
@@ -176,12 +176,19 @@ Write in Vietnamese. Summarize current behavior in current, confirmed target in 
     let v = crate::evidence::execute(&mut command, data, blocks, Some(live))?;
     live.change("Đang kiểm tra báo cáo");
     let result = &v["structured_output"];
-    let analysis = interpret(result, Path::new(&p.repo))?;
+    let (ready, mut report, brief, already_implemented) = interpret(result, Path::new(&p.repo))?;
+    j.implementation_plan.clear();
+    if ready && !already_implemented {
+        let plan = result["implementation_plan"].as_str().unwrap_or_default().trim();
+        ensure!(!plan.is_empty(), "Claude chưa lập kế hoạch triển khai.");
+        j.implementation_plan = plan.to_owned();
+        report.push_str(&format!("\n\n### Kế hoạch triển khai\n\n{plan}"));
+    }
     if let Some(id) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
         j.analysis_session = id.into();
         j.analysis_scope = scope(j, p);
     }
-    Ok(analysis)
+    Ok((ready, report, brief, already_implemented))
 }
 
 fn source_evidence(repo: &Path, relative: &str, excerpt: &str) -> Option<String> {

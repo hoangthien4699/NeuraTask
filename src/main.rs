@@ -1,9 +1,11 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod android;
+mod android_permissions;
 mod bot;
 mod claude;
 mod clickup_watch;
+mod credentials;
 mod pet;
 mod style;
 use style::{BOLD, cyan, fg, rose, steel, sub};
@@ -20,6 +22,7 @@ mod api;
 mod engine;
 mod evidence;
 mod model;
+mod pull_requests;
 use engine::*;
 use iced::{
     widget::*,
@@ -34,6 +37,13 @@ use std::{
     time::{Duration, Instant},
 };
 fn main() -> iced::Result {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--android-permission-hook") {
+        if let Some(scope) = args.next() {
+            android_permissions::run_hook(&scope);
+        }
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     pet::prepare(false);
     iced::daemon("NeuraTask", dispatch, pet::draw)
@@ -176,22 +186,22 @@ fn tick(a: &App) -> Subscription<Msg> {
 }
 fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
     let benchmark_scroll_frame = a.benchmark_scroll && matches!(msg, Msg::Frame);
-    if matches!(msg, Msg::CheckDevice) {
+    if matches!(msg, Msg::CheckDevice | Msg::ConnectDevice) {
         let project = a.form.clone();
-        if !project.device_testing()
+        if !project.android()
             || a.device_check.as_ref().is_some_and(|check| check.result.is_none())
         {
             return iced::Task::none();
         }
         a.device_check = Some(DeviceCheck {
             project: project.id.clone(),
-            serial: project.android_device.trim().into(),
             adb_path: project.adb_path.trim().into(),
             result: None,
         });
+        let endpoint = matches!(msg, Msg::ConnectDevice).then(|| a.adb_address.trim().to_owned());
         let (tx, rx) = iced::futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let result = android::check_device(&project).map_err(|error| format!("{error:#}"));
+            let result = android::devices(&project, endpoint.as_deref()).map_err(|error| format!("{error:#}"));
             let _ = tx.send(result);
         });
         return iced::Task::perform(rx, |result| {
@@ -399,17 +409,26 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
         a.status = "Đã sao chép vào clipboard".into();
         return iced::clipboard::write(reference);
     }
-    if let Msg::OpenClickUp(id) = msg {
-        let Some(url) = clickup_task_url(&id) else {
-            update(a, Msg::ClickUpOpenFailed);
+    if matches!(&msg, Msg::OpenClickUp(_) | Msg::OpenPullRequest(_)) {
+        let (url, failed) = match msg {
+            Msg::OpenClickUp(id) => (clickup_task_url(&id), Msg::ClickUpOpenFailed),
+            Msg::OpenPullRequest(id) => (
+                a.data.jobs.iter().find(|job| job.id == id).and_then(|job| match &job.publication {
+                    pull_requests::Publication::Ready(url) if pull_requests::valid_link(url) => Some(url.clone()),
+                    _ => None,
+                }), Msg::PullRequestOpenFailed),
+            _ => unreachable!(),
+        };
+        let Some(url) = url else {
+            update(a, failed);
             return iced::Task::none();
         };
         let (tx, rx) = iced::futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let _ = tx.send(open_in_browser(&url));
         });
-        return iced::Task::perform(rx, |result| {
-            if result.unwrap_or(false) { Msg::Stay } else { Msg::ClickUpOpenFailed }
+        return iced::Task::perform(rx, move |result| {
+            if result.unwrap_or(false) { Msg::Stay } else { failed.clone() }
         });
     }
     if let Msg::CopyCliCommand(command) = msg {
@@ -557,6 +576,7 @@ enum TaskTab {
     Overview,
     Analysis,
     Notes,
+    QaScenario,
     ClickUp,
     History,
 }
@@ -602,6 +622,8 @@ struct App {
     selected: String,
     form: Project,
     device_check: Option<DeviceCheck>,
+    adb_address: String,
+    adb_connected_only: bool,
     links: bool,
     scope_key: String,
     filter: String,
@@ -610,6 +632,7 @@ struct App {
     query: String,
     drafts: HashMap<String, String>,
     notes: HashMap<String, text_editor::Content>,
+    qa_scenarios: HashMap<String, text_editor::Content>,
     chosen: Option<Workspace>,
     token: String,
     role: String,
@@ -622,19 +645,18 @@ struct App {
     options: HashMap<String, TaskOptions>,
     show_accounts: bool,
     edit_token: bool,
+    bitbucket_token: String,
     other_query: String,
 }
 struct DeviceCheck {
     project: String,
-    serial: String,
     adb_path: String,
-    result: Option<Result<(), String>>,
+    result: Option<Result<Vec<android::Device>, String>>,
 }
 
 impl DeviceCheck {
     fn matches(&self, project: &Project) -> bool {
         self.project == project.id
-            && self.serial == project.android_device.trim()
             && self.adb_path == project.adb_path.trim()
     }
 }
@@ -851,6 +873,8 @@ fn empty(tx: mpsc::Sender<Action>, rx: mpsc::Receiver<(Data, String, bool)>) -> 
         selected: String::new(),
         form: blank(""),
         device_check: None,
+        adb_address: String::new(),
+        adb_connected_only: false,
         links: false,
         scope_key: String::new(),
         filter: "Tất cả".into(),
@@ -859,6 +883,7 @@ fn empty(tx: mpsc::Sender<Action>, rx: mpsc::Receiver<(Data, String, bool)>) -> 
         query: String::new(),
         drafts: HashMap::new(),
         notes: HashMap::new(),
+        qa_scenarios: HashMap::new(),
         chosen: None,
         token: String::new(),
         role: String::new(),
@@ -871,6 +896,7 @@ fn empty(tx: mpsc::Sender<Action>, rx: mpsc::Receiver<(Data, String, bool)>) -> 
         options: HashMap::new(),
         show_accounts: false,
         edit_token: false,
+        bitbucket_token: String::new(),
         other_query: String::new(),
     }
 }
@@ -904,6 +930,8 @@ enum Msg {
     CopyCliCommand(&'static str),
     CopyReference(String),
     OpenClickUp(String),
+    OpenPullRequest(String),
+    PullRequestOpenFailed,
     ClickUpOpenFailed,
     CopyTemplate,
     TermList,
@@ -951,6 +979,7 @@ enum Msg {
     Sort(&'static str),
     Fold(String),
     NoteEdit(String, text_editor::Action),
+    QaScenarioEdit(String, text_editor::Action),
     Connect,
     Choose(Workspace),
     Account,
@@ -959,7 +988,12 @@ enum Msg {
     AutoReply(bool),
     AndroidAuto(bool),
     CheckDevice,
-    DeviceChecked(Result<(), String>),
+    ConnectDevice,
+    DeviceChecked(Result<Vec<android::Device>, String>),
+    AdbAddress(String),
+    AdbConnectedOnly(bool),
+    AddQaDevice(String),
+    QaDevice(String, String),
     SkipQa(String, u64),
     ProjectFilter(String),
     Confirm(String),
@@ -971,6 +1005,8 @@ enum Msg {
     Option(String, usize, String),
     Accounts,
     EditToken,
+    BitbucketToken(String),
+    SaveBitbucketToken,
 }
 fn field(p: &mut Project, i: usize) -> &mut String {
     match i {
@@ -979,7 +1015,7 @@ fn field(p: &mut Project, i: usize) -> &mut String {
         4 => &mut p.agent,
         9 => &mut p.apk_dir,
         19 => &mut p.test_guide,
-        20 => &mut p.android_device,
+        20 => &mut p.android_devices,
         21 => &mut p.adb_path,
         _ => &mut p.runner,
     }
@@ -1143,10 +1179,13 @@ fn update(a: &mut App, m: Msg) {
                 | Action::ScanChat(k)
                 | Action::ScanRun(k, ..)
                 | Action::Note(k, ..)
+                | Action::QaScenario(k, ..)
+                | Action::QaFile(k, ..)
                 | Action::AskBrief(k, ..)
                 | Action::Revise(k, ..)
                 | Action::Rebuild(k, ..)
                 | Action::Reconcile(k, ..)
+                | Action::RetryPullRequest(k, ..)
                 | Action::Output(k, ..) => Some(k),
                 _ => None,
             };
@@ -1331,13 +1370,23 @@ fn update(a: &mut App, m: Msg) {
             }
         }
         Msg::Tab(_) | Msg::CopyBrief | Msg::CopyTemplate | Msg::CopyReference(_)
-        | Msg::OpenClickUp(_) | Msg::IgnoreLink => {}
+        | Msg::OpenClickUp(_) | Msg::OpenPullRequest(_) | Msg::IgnoreLink => {}
+        Msg::PullRequestOpenFailed => {
+            a.status = "Không mở được PR trong trình duyệt.".into();
+            a.failure = true;
+        }
         Msg::ClickUpOpenFailed => {
             a.status = "Không mở được task ClickUp trong trình duyệt.".into();
             a.failure = true;
         }
         Msg::Session(id, open) => a.sessions.entry(id).or_default().toggle = Some(open),
         Msg::TaskTab(tab) => {
+            if tab == TaskTab::QaScenario {
+                if let Some(job) = a.data.jobs.iter().find(|job| job.id == a.selected) {
+                    a.qa_scenarios.entry(job.id.clone()).or_insert_with(||
+                        text_editor::Content::with_text(&job.qa_scenario));
+                }
+            }
             a.tab = tab;
             a.confirm.clear();
         }
@@ -1449,7 +1498,20 @@ fn update(a: &mut App, m: Msg) {
         }
         Msg::AutoReply(v) => a.form.auto_reply = v,
         Msg::AndroidAuto(v) => a.form.android_auto = v,
-        Msg::CheckDevice => {}
+        Msg::CheckDevice | Msg::ConnectDevice => {}
+        Msg::AdbAddress(address) => a.adb_address = address,
+        Msg::AdbConnectedOnly(only) => a.adb_connected_only = only,
+        Msg::AddQaDevice(serial) => {
+            let mut serials = a.form.device_serials();
+            if !serials.contains(&serial.as_str()) {
+                serials.push(&serial);
+                a.form.android_devices = serials.join(", ");
+                a.form.android_device.clear();
+            }
+        }
+        Msg::QaDevice(key, serial) => {
+            a.options.entry(key).or_default().device = Some(serial);
+        }
         Msg::DeviceChecked(result) => {
             if let Some(check) = a.device_check.as_mut() {
                 check.result = Some(result);
@@ -1473,7 +1535,17 @@ fn update(a: &mut App, m: Msg) {
             a.edit_token = !a.edit_token;
             a.token.clear();
         }
-        Msg::Advanced => a.advanced = !a.advanced,
+        Msg::BitbucketToken(token) => a.bitbucket_token = token,
+        Msg::SaveBitbucketToken => {
+            if !a.busy && !a.bitbucket_token.trim().is_empty() {
+                let token = std::mem::take(&mut a.bitbucket_token);
+                update(a, Msg::Go(Action::BitbucketToken(token.trim().to_owned())));
+            }
+        }
+        Msg::Advanced => {
+            a.advanced = !a.advanced;
+            a.bitbucket_token.clear();
+        }
         Msg::Option(key, i, v) => {
             let opts = a.options.entry(key).or_default();
             match i {
@@ -1497,6 +1569,7 @@ fn update(a: &mut App, m: Msg) {
         }
         Msg::Edit(k) => {
             a.advanced = false;
+            a.adb_address.clear();
             a.form = a
                 .data
                 .projects
@@ -1530,6 +1603,10 @@ fn update(a: &mut App, m: Msg) {
                 15 => a.role = v,
                 16 => a.username = v,
                 17 => a.pass = v,
+                20 => {
+                    a.form.android_device.clear();
+                    a.form.android_devices = v;
+                }
                 _ => *field(&mut a.form, i) = v,
             }
         }
@@ -1617,6 +1694,11 @@ fn update(a: &mut App, m: Msg) {
                 a.collapsed.insert(key);
             }
         }
+        Msg::QaScenarioEdit(key, action) => {
+            if let Some(content) = a.qa_scenarios.get_mut(&key) {
+                content.perform(action);
+            }
+        }
         Msg::NoteEdit(key, action) => {
             if let Some(content) = a.notes.get_mut(&key) {
                 content.perform(action);
@@ -1635,10 +1717,10 @@ fn update(a: &mut App, m: Msg) {
             if a.busy || a.benchmark {
                 return;
             }
-            if let Action::Sync(ref mut protected) = act {
+            if let Action::Sync(ref mut protected) | Action::SyncNow(ref mut protected) = act {
                 protected.extend(
                     a.parked
-                        .iter()
+                        .iter().chain(a.terminal.iter())
                         .filter(|t| !t.ended && !t.id.is_empty())
                         .map(|t| t.id.clone()),
                 );
@@ -1659,7 +1741,7 @@ fn update(a: &mut App, m: Msg) {
             if matches!(act, Action::Note(_, _, _, true) | Action::ScanChat(_)) {
                 a.tab = TaskTab::Overview;
             }
-            let syncing = matches!(&act, Action::Sync(_));
+            let syncing = matches!(&act, Action::Sync(_) | Action::SyncNow(_));
             if a.tx.send(act).is_ok() {
                 if syncing {
                     if let Some(watch) = a.watch.as_mut() {
@@ -1814,7 +1896,8 @@ fn task_matches(a: &App, j: &Job, name: &str, q: &str) -> bool {
         && match a.filter.as_str() {
             "Tất cả" => true,
             "Cần tôi xử lý" => {
-                matches!(
+                matches!(j.publication, pull_requests::Publication::Ready(_) | pull_requests::Publication::Failed(_))
+                    || matches!(
                     j.phase,
                     Link | Analyze
                         | Info
@@ -2066,7 +2149,7 @@ fn toolbar(a: &App) -> Element<'_, Msg> {
         control("Pet nổi".into(), false, Some(Msg::Shrink)),
         button(text(if a.busy { "Đang xử lý" } else { "Đồng bộ" }).font(BOLD).size(13))
             .padding([7, 12]).style(style::main_button)
-            .on_press_maybe((!a.busy && !a.data.team.is_empty()).then_some(Msg::Go(Action::Sync(vec![]))))
+            .on_press_maybe((!a.busy && !a.data.team.is_empty()).then_some(Msg::Go(Action::SyncNow(vec![]))))
     ].spacing(5).align_y(iced::Center))
     .padding([0, 14]).height(52).center_y(52).width(Fill).style(style::chrome).into()
 }
@@ -2731,6 +2814,18 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 );
             }
         }
+        if connected && a.advanced && !a.show_accounts {
+            right = right.push(column![
+                text("Pull request Bitbucket").size(14).font(BOLD),
+                row![
+                    text_input("API token có quyền tạo PR", &a.bitbucket_token)
+                        .secure(true).style(style::field).padding(9).on_input(Msg::BitbucketToken),
+                    button("Lưu token").style(style::ghost)
+                        .on_press_maybe((!a.busy && !a.bitbucket_token.trim().is_empty())
+                            .then_some(Msg::SaveBitbucketToken)),
+                ].spacing(8).align_y(iced::Center)
+            ].spacing(6));
+        }
         if a.show_accounts {
             if let Some(saved) = current {
                 right = right.push(text(format!("Dự án {}", saved.id)))
@@ -2880,10 +2975,32 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     let checking = a.device_check.as_ref().is_some_and(|check| check.result.is_none());
                     let status: Element<'_, Msg> = match a.device_check.as_ref().filter(|check| check.matches(&p)) {
                         Some(check) => match &check.result {
-                            None => text(format!("Đang kiểm tra thiết bị {}…", check.serial)).size(14).color(sub()).into(),
-                            Some(Ok(())) => text(format!("Kết nối thành công · {}", check.serial))
-                                .font(BOLD).size(14).color(style::accent(Done)).into(),
-                            Some(Err(reason)) => text(format!("Kết nối thất bại · {reason}"))
+                            None => text("Đang kiểm tra kết nối ADB…").size(14).color(sub()).into(),
+                            Some(Ok(devices)) if devices.is_empty() => {
+                                text("ADB chưa thấy thiết bị nào.").size(14).color(sub()).into()
+                            }
+                            Some(Ok(devices)) if a.adb_connected_only && devices.iter().all(|device| device.state != "device") => {
+                                text("Chưa có thiết bị ADB đã kết nối.").size(14).color(sub()).into()
+                            }
+                            Some(Ok(devices)) => column(devices.iter().filter(|device| !a.adb_connected_only || device.state == "device").map(|device| {
+                                let configured = p.device_serials().contains(&device.serial.as_str());
+                                let state = match device.state.as_str() {
+                                    "device" => "Đã kết nối",
+                                    "offline" => "Mất kết nối",
+                                    "unauthorized" => "Chờ cấp quyền",
+                                    state => state,
+                                };
+                                let label = if device.model.is_empty() { device.serial.clone() }
+                                    else { format!("{} · {}", device.model, device.serial) };
+                                row![
+                                    text(label).size(13).width(Fill),
+                                    text(state).size(13).color(if device.state == "device" { style::accent(Done) } else { style::amber() }),
+                                    button(if configured { "Đã thêm" } else { "Thêm" }).style(style::ghost)
+                                        .padding([4, 8]).on_press_maybe((!configured && device.state == "device")
+                                            .then(|| Msg::AddQaDevice(device.serial.clone()))),
+                                ].align_y(iced::Center).spacing(8).into()
+                            })).spacing(4).into(),
+                            Some(Err(reason)) => text(format!("Lỗi ADB · {reason}"))
                                 .size(14).color(rose()).into(),
                         },
                         None => column![].into(),
@@ -2894,14 +3011,22 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     right = right.push(
                         column![
                             text("Thiết bị kiểm thử Android").font(BOLD).size(15),
-                            text_input("Mã ADB từ adb devices (ví dụ emulator-5554)", &p.android_device)
+                            text_input("Serial được dùng cho QA, cách nhau bằng dấu phẩy", p.device_list())
                                 .on_input(|s| Msg::Set(20, s)).padding(9).style(style::field),
                             text_input("Đường dẫn adb nếu ngoài PATH và Android SDK", &p.adb_path)
                                 .on_input(|s| Msg::Set(21, s)).padding(9).style(style::field),
-                            button("Kiểm tra kết nối thiết bị").style(style::ghost).padding([7, 12])
-                                .on_press_maybe((!checking && p.device_testing()).then_some(Msg::CheckDevice)),
+                            row![
+                                text_input("IP:cổng của thiết bị đã ghép đôi", &a.adb_address)
+                                    .on_input(Msg::AdbAddress).padding(9).style(style::field),
+                                button("Kết nối Wi-Fi").style(style::ghost).padding([7, 9])
+                                    .on_press_maybe((!checking && !a.adb_address.trim().is_empty()).then_some(Msg::ConnectDevice)),
+                                button("Quét ADB").style(style::ghost).padding([7, 9])
+                                    .on_press_maybe((!checking).then_some(Msg::CheckDevice)),
+                            ].align_y(iced::Center).spacing(6),
+                            checkbox("Chỉ hiện thiết bị đã kết nối", a.adb_connected_only)
+                                .on_toggle(Msg::AdbConnectedOnly),
                             status,
-                            text("Có thiết bị thì Agent cài bản test trước. QA đạt mới build APK gửi tester.").size(14).color(sub()),
+                            text("Tự chọn ưu tiên thiết bị sẵn sàng theo thứ tự đã nhập. Bạn có thể chọn riêng trên từng task.").size(14).color(sub()),
                             checkbox("Tự thực thi task đã phân tích rõ và tiếp tục khi tester yêu cầu sửa", p.android_auto)
                                 .on_toggle(Msg::AndroidAuto)
                         ].spacing(6)
@@ -3100,6 +3225,8 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     "Đã đúng yêu cầu"
                 } else if j.phase == Run {
                     "Chờ tiếp tục"
+                } else if j.phase == AwaitChecks {
+                    "Chờ Review & QA"
                 } else {
                     j.phase.label()
                 };
@@ -3207,6 +3334,15 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
             } else {
                 Space::new(0, 0).into()
             };
+            let pr_action: Element<'_, Msg> = match &j.publication {
+                pull_requests::Publication::Ready(_) => button(text("Mở PR ↗").size(12).font(BOLD))
+                    .style(style::main_button).padding([4, 8])
+                    .on_press(Msg::OpenPullRequest(j.id.clone())).into(),
+                pull_requests::Publication::Failed(_) if !j.review_tree.is_empty() => button(text("Thử lại tạo PR").size(12))
+                    .style(style::ghost).padding([4, 8]).on_press_maybe((!a.busy).then(||
+                        Msg::Go(Action::RetryPullRequest(j.id.clone(), j.revision)))).into(),
+                _ => Space::new(0, 0).into(),
+            };
             let identity = row![
                 style::project_mark(&identity_key, &project_name),
                 text(excerpt(&project_name, 32))
@@ -3216,6 +3352,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 text(j.id.clone()).font(iced::Font::MONOSPACE).size(12).color(sub()),
                 horizontal_space(),
                 clickup_link,
+                pr_action,
                 style::badge(
                     if j.inactive {
                         "Đã ngừng giao"
@@ -3259,7 +3396,13 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     Analyze => "Mình sẽ đọc yêu cầu và ghi chú khi bạn phân tích.",
                     Link => "Liên kết thư mục mã nguồn để mình bắt đầu.",
                     Wait => "Mình đang chờ tester phản hồi.",
-                    Done => "Task đã hoàn tất.",
+                    Done => match &j.publication {
+                        pull_requests::Publication::Ready(_) => "PR đã sẵn sàng để bạn review và merge.",
+                        pull_requests::Publication::Pending => "ClickUp đã Closed. Đang chuẩn bị PR.",
+                        pull_requests::Publication::NoChanges => "Task đã Closed. Nhánh task không có thay đổi cần đưa vào PR.",
+                        pull_requests::Publication::Failed(reason) => reason,
+                        _ => "Task đã hoàn tất.",
+                    },
                     Review => "Bạn xem lại thay đổi trước khi duyệt nhé.",
                     Question => "Bạn kiểm tra câu hỏi trước khi gửi nhé.",
                     Tech if j.qa_blocked => "QA cần bạn xem kết quả và chọn cách tiếp tục.",
@@ -3268,7 +3411,9 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     CheckFailed => "Còn mục tiêu chưa đạt. Xem báo cáo để quyết định sửa tiếp hoặc build APK.",
                     Build => "Kiểm tra cấu hình Android trước khi build.",
                     Upload => "Kiểm tra tệp APK trước khi gửi lên ClickUp.",
-                    Tester => "Đã gửi APK. Chờ tester xác nhận hoặc cập nhật yêu cầu trên ClickUp.",
+                    Tester if j.upload_zip && !j.uploaded.is_empty() => "Đã gửi ZIP. Tester giải nén để cài APK, rồi xác nhận trên ClickUp.",
+                    Tester if !j.uploaded.is_empty() => "Đã gửi APK. Chờ tester đóng task hoặc cập nhật yêu cầu trên ClickUp.",
+                    Tester => "Đã bàn giao. Chờ tester đóng task trên ClickUp.",
                     _ => "Bạn có thể xem tiến độ trong Nhật ký.",
                 }
             };
@@ -3396,6 +3541,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     },
                     TaskTab::Notes
                 ),
+                tab("Kịch bản QA", TaskTab::QaScenario),
                 tab("ClickUp", TaskTab::ClickUp),
                 tab(
                     if live.is_some() {
@@ -3526,6 +3672,18 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     ]
                     .align_y(iced::Center),
                 );
+            }
+            if overview && j.attachment_cleanup != AttachmentCleanup::None {
+                let status = match j.attachment_cleanup {
+                    AttachmentCleanup::Pending | AttachmentCleanup::Verified if !j.attachment_cleanup_error.is_empty() =>
+                        format!("Chưa dọn hết tệp đính kèm. {}", j.attachment_cleanup_error),
+                    AttachmentCleanup::Pending | AttachmentCleanup::Verified => "Đang dọn tệp đính kèm trên ClickUp.".into(),
+                    AttachmentCleanup::Removed => "Đã dọn tệp đính kèm trên ClickUp.".into(),
+                    AttachmentCleanup::AlreadyAbsent => "Task không còn tệp cần dọn.".into(),
+                    AttachmentCleanup::None => String::new(),
+                };
+                right = right.push(text(status).size(14)
+                    .color(if j.attachment_cleanup_error.is_empty() { sub() } else { style::amber() }));
             }
             let quick_note = overview && editable && live.is_none() && j.phase == Info
                 && editor.is_some() && a.confirm != "ask-tester";
@@ -3731,6 +3889,49 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     })
                     .size(15),
                 );
+            }
+            if a.tab == TaskTab::QaScenario {
+                right = right.push(style::title("Kịch bản kiểm thử"))
+                    .push(text("Đính kèm kịch bản trên ClickUp để Review và QA đọc các bước, dữ liệu mẫu và kết quả mong đợi.").size(14).color(sub()));
+                if j.qa_files.is_empty() {
+                    right = right.push(text("Chưa có tệp kịch bản đã đọc. Thêm tệp trên ClickUp rồi chạy lại Review.").size(14).color(sub()));
+                } else if j.can_edit_qa_scenario() && !a.busy {
+                    let auto = QaFile { id: String::new(), name: "Tự chọn tệp kịch bản".into() };
+                    let choices = std::iter::once(auto.clone()).chain(j.qa_files.iter().cloned()).collect::<Vec<_>>();
+                    let selected = choices.iter().find(|file| file.id == j.qa_attachment).cloned().or(Some(auto));
+                    let key = j.id.clone();
+                    let revision = j.revision;
+                    right = right.push(pick_list(choices, selected, move |file| {
+                        Msg::Go(Action::QaFile(key.clone(), revision, file.id))
+                    }).style(style::select).padding([7, 9]));
+                }
+                if let Some(source) = &j.qa_source {
+                    right = right.push(text(format!("Tệp dùng cho Review & QA · {}", source.file.name))
+                        .size(14).font(BOLD).color(cyan()));
+                }
+                right = right.push(text("Ghi chú bổ sung cho QA").size(14).font(BOLD));
+                if let Some(content) = a.qa_scenarios.get(&j.id) {
+                    let key = j.id.clone();
+                    let mut field = text_editor(content).height(160).size(15).padding(11)
+                        .placeholder("Nhập các bước kiểm thử và kết quả mong đợi…");
+                    if !a.busy && j.can_edit_qa_scenario() {
+                        field = field.on_action(move |action| Msg::QaScenarioEdit(key.clone(), action));
+                    }
+                    let scenario = content.text().trim().to_owned();
+                    right = right.push(field);
+                    if j.can_edit_qa_scenario() {
+                        bar = bar.push(button("Lưu ghi chú QA").style(style::main_button).padding([7, 12])
+                            .on_press_maybe((!a.busy && scenario != j.qa_scenario).then(||
+                                Msg::Go(Action::QaScenario(j.id.clone(), j.revision, scenario)))));
+                    }
+                }
+                for (index, case) in j.qa_cases.iter().enumerate() {
+                    right = right.push(container(column![
+                        text(format!("Kịch bản {}", index + 1)).size(14).font(BOLD),
+                        text(&case.steps).size(15),
+                        text(format!("Mong đợi · {}", case.expected)).size(14).color(sub())
+                    ].spacing(5)).width(Fill).padding(12).style(style::panel));
+                }
             }
             if a.tab == TaskTab::History {
                 if let Some(h) = a.sessions.get(&j.id).filter(|h| !h.entries.is_empty()) {
@@ -3982,7 +4183,39 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 }
             }
             if overview {
-                if live.is_none() && !j.output.is_empty() {
+                if !a.busy && !j.inactive && (matches!(j.phase, AwaitChecks | Audit | Check)
+                    || j.phase == Tech && j.blocked_stage.is_some_and(|phase| matches!(phase, Audit | Check)))
+                {
+                    if let Some(cfg) = j.cfg.as_ref().filter(|cfg| cfg.android()) {
+                        let settings = project.filter(|p| p.repo == cfg.repo && p.android()).unwrap_or(cfg);
+                        let serials = settings.device_serials();
+                        if serials.is_empty() {
+                            right = right.push(text("Thêm thiết bị ADB trong Liên kết dự án để chạy QA Android.").size(14).color(sub()));
+                        } else {
+                            let automatic = "Tự chọn thiết bị sẵn sàng";
+                            let preferred = opts.device.as_deref().unwrap_or(&j.qa_device);
+                            let selected = if preferred.is_empty() { automatic } else { preferred };
+                            let choices = std::iter::once(automatic.to_owned())
+                                .chain(serials.into_iter().map(str::to_owned)).collect::<Vec<_>>();
+                            let id = j.id.clone();
+                            right = right.push(
+                                row![
+                                    text("Thiết bị QA").font(BOLD).size(14),
+                                    pick_list(choices, Some(selected.to_owned()), move |choice| {
+                                        Msg::QaDevice(id.clone(), if choice == automatic { String::new() } else { choice })
+                                    }).style(style::select).padding([6, 9]),
+                                ].spacing(8).align_y(iced::Center)
+                            );
+                        }
+                    }
+                }
+                if j.phase == Question && !j.qa_question.is_empty() {
+                    right = right.push(container(column![
+                        text("Câu hỏi về kịch bản QA").size(15).font(BOLD),
+                        text(&j.qa_question).size(15)
+                    ].spacing(6)).padding(12).width(Fill).style(style::panel));
+                }
+                if live.is_none() && !j.output.is_empty() && (j.phase != Question || j.qa_question.is_empty()) {
                     right = right
                         .push(style::title(if j.phase == Question {
                             "Câu hỏi của Agent"
@@ -4065,6 +4298,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     AwaitChecks => "Chạy Review và QA",
                     CheckFailed => "Sửa tiếp",
                     Tech => match j.blocked_stage {
+                        Some(Audit) if j.verified_reply && !j.qa_question.is_empty() => "Xem lại kịch bản và chạy QA",
                         Some(Audit) => "Thử lại Review",
                         Some(Check) => "Thử lại QA",
                         Some(Run) => "Thử lại Lập trình",
@@ -4074,13 +4308,14 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     Check => "Chạy lại QA",
                     Review => {
                         if !j.cfg.as_ref().unwrap().android() {
-                            "Hoàn tất"
+                            "Bàn giao tester"
                         } else {
                             "Build và gửi APK"
                         }
                     }
                     Question if !draft.trim().is_empty() => "Trả lời Agent và tiếp tục",
                     Question => "Gửi câu hỏi lên ClickUp",
+                    Upload if j.upload_zip => "Thử gửi ZIP",
                     Link | Analyze | Wait | Tester | Done => "",
                     _ => "Tiếp tục bước đang dở",
                 };
@@ -4179,9 +4414,9 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 let confirm = format!("build-unverified/{}", j.id);
                 bar = bar.push(
                     if a.confirm == confirm {
-                        button("Xác nhận build và gửi APK").on_press(Msg::SkipQa(j.id.clone(), j.revision))
+                        button("Xác nhận duyệt QA và gửi APK").on_press(Msg::SkipQa(j.id.clone(), j.revision))
                     } else {
-                        button("Build APK khi QA chưa đạt").on_press(Msg::Confirm(confirm))
+                        button("Duyệt QA thủ công").on_press(Msg::Confirm(confirm))
                     }
                     .style(style::ghost)
                     .padding([7, 12]),
@@ -4374,7 +4609,8 @@ fn poll_background(a: &mut App) {
             a.pet.sync(&a.data, &data)
         };
         let results = a.pet.analysis_results(&a.data, &data, busy);
-        a.pet.announce(new_alerts + results);
+        let prs = a.pet.pull_request_results(&a.data, &data);
+        a.pet.announce(new_alerts + results + prs);
         a.data = data;
         if changed {
             refresh_preview(a);

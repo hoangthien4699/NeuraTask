@@ -1,6 +1,25 @@
 #!/bin/sh
 set -eu
 export PATH="$HOME/.cargo/bin:$PATH"
+sign_identity=${NEURATASK_CODESIGN_IDENTITY:-}
+local_identity="$HOME/Library/Application Support/TaskBotTHS/macos-signing-identity"
+if [ -z "$sign_identity" ] && [ -f "$local_identity" ]; then
+    IFS= read -r sign_identity < "$local_identity"
+    case "$sign_identity" in
+        *[!0123456789ABCDEFabcdef]*|'')
+            printf '%s\n' "Invalid NeuraTask signing fingerprint in $local_identity" >&2
+            exit 1
+            ;;
+    esac
+    if [ "${#sign_identity}" -ne 40 ] || ! security find-identity -p codesigning | grep -Fq "$sign_identity"; then
+        printf '%s\n' "The configured NeuraTask signing identity is missing from Keychain." >&2
+        exit 1
+    fi
+    set -- --timestamp=none
+else
+    set --
+fi
+sign_identity=${sign_identity:--}
 cargo build --release --features gpu --locked --offline
 app="NeuraTask.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources"
@@ -21,5 +40,5 @@ cat > "$app/Info.plist" <<'PLIST'
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "NeuraTask.app"
-codesign --verify "NeuraTask.app"
+codesign --force --sign "$sign_identity" "$@" "NeuraTask.app"
+codesign --verify --strict "NeuraTask.app"

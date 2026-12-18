@@ -30,6 +30,7 @@ pub struct Project {
     pub auto_reply: bool,
     pub android_auto: bool,
     pub android_device: String,
+    pub android_devices: String,
     pub adb_path: String,
     pub kind: String,
     pub ai: bool,
@@ -139,21 +140,62 @@ impl Phase {
             Review => "Chờ kiểm tra",
             Build => "Build APK",
             Upload => "Gửi APK",
-            Tester => "Chờ tester kiểm tra APK",
+            Tester => "Chờ tester xác nhận",
             Close => "Đang đóng",
             Done => "Đã xong",
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QaFile {
+    pub id: String,
+    pub name: String,
+}
+impl std::fmt::Display for QaFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QaSource {
+    pub file: QaFile,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TestCase {
+    pub steps: String,
+    pub expected: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttachmentCleanup {
+    #[default]
+    None,
+    Pending,
+    Verified,
+    Removed,
+    AlreadyAbsent,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Job {
+    pub qa_device: String,
     pub workflow: Workflow,
     pub task_tester: String,
     pub passed: Vec<String>,
     pub qa_blocked: bool,
+    pub qa_scenario: String,
+    pub qa_files: Vec<QaFile>,
+    pub qa_attachment: String,
+    pub qa_source: Option<QaSource>,
+    pub qa_cases: Vec<TestCase>,
+    pub qa_question: String,
     pub blocked_stage: Option<Phase>,
     pub work_base: String,
+    pub review_tree: String,
+    pub publication: crate::pull_requests::Publication,
     pub qa_delivery_status: String,
     pub verified_reply: bool,
     pub session: String,
@@ -190,6 +232,7 @@ pub struct Job {
     pub remote_color: String,
     pub note: String,
     pub report: String,
+    pub implementation_plan: String,
     pub tester_brief: String,
     pub phase: Phase,
     pub cfg: Option<Project>,
@@ -200,6 +243,11 @@ pub struct Job {
     pub question: String,
     pub inquiry: Inquiry,
     pub uploaded: String,
+    pub attachment_cleanup: AttachmentCleanup,
+    pub attachment_cleanup_error: String,
+    pub verified_delivery_attachment: String,
+    pub cleanup_all_attachments: bool,
+    pub upload_zip: bool,
     pub error: String,
     pub log: Vec<String>,
     pub revision: u64,
@@ -248,18 +296,27 @@ impl Job {
     pub fn finish(&mut self) -> Result<()> {
         ensure!(self.phase == Review, "Chưa được duyệt");
         let p = self.cfg.as_ref().unwrap();
-        if p.device_testing() {
-            self.qa_delivery_status = self.workflow.testing_status().unwrap_or(&p.active).to_owned();
-            ensure!(!self.qa_delivery_status.is_empty(), "Thiếu trạng thái ClickUp của task");
+        if p.android() {
+            self.qa_delivery_status = self.workflow.apk_delivery_status().unwrap_or(&p.active).to_owned();
+            ensure!(
+                !p.device_testing() || !self.qa_delivery_status.is_empty(),
+                "Thiếu trạng thái ClickUp của task"
+            );
         }
         self.estimate = now().saturating_sub(self.start).max(60000);
         self.step(if p.android() { Build } else { Close });
         Ok(())
     }
+    pub fn can_edit_qa_scenario(&self) -> bool {
+        !self.inactive && self.pending.is_empty()
+            && !matches!(self.phase, Build | Upload | Tester | Close | Done)
+    }
+
     pub fn can_skip_qa(&self) -> bool {
         !self.inactive && self.start > 0
             && (matches!(self.phase, Check | CheckFailed)
-                || self.phase == Tech && (self.qa_blocked || self.blocked_stage == Some(Audit))
+                || self.phase == Question && !self.qa_question.is_empty() && self.pending.is_empty()
+                || self.phase == Tech && (self.qa_blocked || matches!(self.blocked_stage, Some(Audit | Check)))
                 || matches!(self.phase, Audit | Roles) && !self.error.is_empty())
             && self.cfg.as_ref().is_some_and(Project::android)
     }
@@ -267,7 +324,7 @@ impl Job {
     pub fn skip_qa(&mut self) -> Result<()> {
         ensure!(self.can_skip_qa(), "Task không ở bước QA Android");
         let p = self.cfg.as_ref().unwrap();
-        self.qa_delivery_status = self.workflow.testing_status().unwrap_or(&p.active).to_owned();
+        self.qa_delivery_status = self.workflow.apk_delivery_status().unwrap_or(&p.active).to_owned();
         ensure!(!self.qa_delivery_status.is_empty(), "Thiếu trạng thái ClickUp của task");
         self.qa_blocked = false;
         self.passed.clear();
@@ -319,6 +376,7 @@ impl Job {
             self.analysis_scope.clear();
         }
         self.tester_brief.clear();
+        self.implementation_plan.clear();
         self.analysis_already_implemented = false;
         if p.ai {
             let (ready, report, brief, already_implemented) =
@@ -441,6 +499,14 @@ impl Job {
                 "Bạn muốn thay đổi hành vi nào?"
             }
         );
+        if ready {
+            self.implementation_plan = [
+                "1. Đối chiếu yêu cầu với luồng hiện tại và đọc các tệp liên quan đã liệt kê.",
+                "2. Chỉnh đúng chức năng và vai trò trong phạm vi task. Nêu phần còn mơ hồ nếu không xác định được từ mã nguồn.",
+                "3. Ghi lại tệp và hành vi đã sửa để Review & QA đối chiếu với kịch bản đính kèm.",
+            ].join("\n");
+            self.report.push_str(&format!("\n\n### Kế hoạch triển khai sơ bộ\n\n{}", self.implementation_plan));
+        }
         if !p.roles.is_empty() {
             self.report += &format!("\nVai trò cần kiểm tra • {}", p.roles.join(", "));
         }
@@ -498,8 +564,21 @@ impl std::fmt::Display for Workspace {
 pub struct Workflow {
     pub active: Vec<String>,
     pub done: Vec<String>,
+    #[serde(default)]
+    pub non_closed_done: Vec<String>,
 }
 impl Workflow {
+    pub(crate) fn apk_delivery_status(&self) -> Option<&str> {
+        for name in ["complete", "completed", "hoàn thành", "hoàn tất"] {
+            if let Some(status) = self.active.iter().chain(&self.non_closed_done)
+                .find(|status| status.trim().eq_ignore_ascii_case(name)) {
+                return Some(status);
+            }
+        }
+        self.testing_status().filter(|status| !status.trim().eq_ignore_ascii_case("in review"))
+    }
+
+
     pub(crate) fn testing_status(&self) -> Option<&str> {
         [
             &["testing", "qa", "đang kiểm thử"][..],
@@ -518,6 +597,7 @@ impl Workflow {
 }
 #[derive(Default, Clone, Debug)]
 pub struct TaskOptions {
+    pub device: Option<String>,
     pub active: String,
     pub done: String,
     pub tester: String,

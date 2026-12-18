@@ -1,6 +1,6 @@
 use crate::{
     api::id,
-    model::{safe_context, Job},
+    model::{safe_context, Job, QaFile, QaSource},
 };
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -84,6 +84,71 @@ fn download(client: &Client, url: &str) -> Result<Vec<u8>> {
     ensure!(bytes.len() <= LIMIT, "vượt 4 MB");
     Ok(bytes)
 }
+const TEXT_LIMIT: usize = 64_000;
+
+fn office_xml(archive: &mut zip::ZipArchive<io::Cursor<&[u8]>>, name: &str) -> Result<String> {
+    let entry = archive.by_name(name).context("Thiếu nội dung trong tệp Office")?;
+    let mut xml = String::new();
+    entry.take(512_001).read_to_string(&mut xml)?;
+    ensure!(xml.len() <= 512_000, "Phần XML trong tệp Office vượt giới hạn");
+    Ok(xml)
+}
+
+fn office_text(ext: &str, bytes: &[u8]) -> Result<String> {
+    let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).context("Tệp Office không hợp lệ")?;
+    if ext == "docx" {
+        let xml = office_xml(&mut archive, "word/document.xml")?;
+        let doc = roxmltree::Document::parse(&xml)?;
+        let paragraphs = doc.descendants().filter(|node| node.has_tag_name("p"))
+            .map(|paragraph| paragraph.descendants().filter(|node| node.has_tag_name("t"))
+                .filter_map(|node| node.text()).collect::<String>());
+        return Ok(paragraphs.collect::<Vec<_>>().join("\n"));
+    }
+    let strings = if archive.index_for_name("xl/sharedStrings.xml").is_some() {
+        office_xml(&mut archive, "xl/sharedStrings.xml")?
+    } else {
+        "<sst/>".into()
+    };
+    let doc = roxmltree::Document::parse(&strings)?;
+    let shared: Vec<String> = doc.descendants().filter(|node| node.has_tag_name("si"))
+        .map(|item| item.descendants().filter(|node| node.has_tag_name("t"))
+            .filter_map(|node| node.text()).collect()).collect();
+    let mut sheets: Vec<_> = archive.file_names().filter(|path| path.starts_with("xl/worksheets/sheet") && path.ends_with(".xml"))
+        .map(str::to_owned).collect();
+    sheets.sort();
+    ensure!(!sheets.is_empty() && sheets.len() <= 20, "Tệp Excel thiếu sheet hoặc có quá nhiều sheet");
+    let mut text = String::new();
+    for sheet in sheets {
+        let xml = office_xml(&mut archive, &sheet)?;
+        let doc = roxmltree::Document::parse(&xml)?;
+        text.push_str(&format!("\n{}\n", sheet.trim_start_matches("xl/worksheets/")));
+        for row in doc.descendants().filter(|node| node.has_tag_name("row")) {
+            for cell in row.children().filter(|node| node.has_tag_name("c")) {
+                let value = cell.children().find(|node| node.has_tag_name("v")).and_then(|node| node.text()).unwrap_or_default();
+                let value = match cell.attribute("t") {
+                    Some("s") => shared.get(value.parse::<usize>()?).context("Ô Excel tham chiếu chuỗi không hợp lệ")?.clone(),
+                    Some("inlineStr") => cell.descendants().filter(|node| node.has_tag_name("t"))
+                        .filter_map(|node| node.text()).collect(),
+                    _ => value.to_owned(),
+                };
+                if !value.is_empty() {
+                    text.push_str(&format!("{}: {} | ", cell.attribute("r").unwrap_or_default(), value));
+                    ensure!(text.len() <= TEXT_LIMIT, "Văn bản kịch bản vượt 64 KB");
+                }
+            }
+            text.push('\n');
+        }
+    }
+    Ok(text)
+}
+
+fn text_block(text: &str) -> Result<V> {
+    ensure!(text.len() <= TEXT_LIMIT, "văn bản vượt 64 KB");
+    ensure!(!text.trim().is_empty() && safe_context(text).is_ok(),
+        "trống hoặc có dấu hiệu chứa thông tin nhạy cảm");
+    Ok(json!({"type":"text","text":text}))
+}
+
 fn block(name: &str, bytes: &[u8]) -> Result<V> {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     let (kind, mime) = match ext.as_str() {
@@ -95,20 +160,103 @@ fn block(name: &str, bytes: &[u8]) -> Result<V> {
         "gif" if bytes.starts_with(b"GIF8") => ("image", "image/gif"),
         "pdf" if bytes.starts_with(b"%PDF-") => ("document", "application/pdf"),
         "txt" | "md" | "csv" | "json" | "log" => {
-            ensure!(bytes.len() <= 64000, "văn bản vượt 64 KB");
-            let text = std::str::from_utf8(bytes).context("không phải UTF-8")?;
-            ensure!(
-                !text.trim().is_empty() && safe_context(text).is_ok(),
-                "trống hoặc có dấu hiệu chứa thông tin nhạy cảm"
-            );
-            return Ok(json!({"type":"text","text":text}));
+            return text_block(std::str::from_utf8(bytes).context("không phải UTF-8")?);
         }
+        "docx" | "xlsx" => return text_block(&office_text(&ext, bytes)?),
         _ => anyhow::bail!("sai định dạng hoặc chưa hỗ trợ"),
     };
     Ok(
         json!({"type":kind,"source":{"type":"base64","media_type":mime,"data":STANDARD.encode(bytes)}}),
     )
 }
+fn attachment_url(file: &V) -> String {
+    ["url_w_query", "url_w_host", "url", "src"].iter()
+        .map(|key| id(&file[*key]))
+        .find(|value| value.starts_with("https://"))
+        .unwrap_or_default()
+}
+
+pub fn qa_files(task: &V) -> Vec<QaFile> {
+    entries(task).filter_map(|file| {
+        let key = id(&file["id"]);
+        let mut name = id(&file["title"]);
+        if name.is_empty() { name = id(&file["name"]); }
+        let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+        let supported = matches!(ext.as_str(), "pdf" | "md" | "txt" | "csv" | "json" | "docx" | "xlsx" | "png" | "jpg" | "jpeg" | "webp" | "gif");
+        (!key.is_empty() && supported && !attachment_url(file).is_empty()).then(|| QaFile {
+            id: key,
+            name: name.chars().filter(|c| !c.is_control()).take(160).collect(),
+        })
+    }).collect()
+}
+
+pub fn choose_qa_file<'a>(files: &'a [QaFile], selected: &str) -> Option<&'a QaFile> {
+    if !selected.is_empty() {
+        return files.iter().find(|file| file.id == selected);
+    }
+    let named = |file: &&QaFile| {
+        let name = file.name.to_lowercase().replace(['_', '-'], " ");
+        name.split(|c: char| !c.is_alphanumeric()).any(|word| word == "qa")
+            || ["kịch bản", "kich ban", "kiểm thử", "kiem thu", "test case", "testcase", "test plan"].iter()
+                .any(|word| name.contains(word))
+    };
+    let mut labelled = files.iter().filter(named);
+    if let Some(first) = labelled.next() {
+        return labelled.next().is_none().then_some(first);
+    }
+    let mut documents = files.iter().filter(|file| {
+        file.name.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(), "pdf" | "md" | "txt" | "csv" | "json" | "docx" | "xlsx"))
+    });
+    let first = documents.next()?;
+    documents.next().is_none().then_some(first)
+}
+
+pub fn qa_content(task: &V, file: QaFile) -> Result<(QaSource, V)> {
+    let client = Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).build()?;
+    qa_content_with(task, file, |url| download(&client, url))
+}
+
+fn qa_content_with(task: &V, file: QaFile, fetch: impl FnOnce(&str) -> Result<Vec<u8>>) -> Result<(QaSource, V)> {
+    let attachment = entries(task).find(|row| id(&row["id"]) == file.id).context("Không còn thấy tệp kịch bản trên ClickUp.")?;
+    let bytes = fetch(&attachment_url(attachment))?;
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let data = block(&file.name, &bytes)?;
+    Ok((QaSource { file, digest }, data))
+}
+
+#[test]
+fn qa_file_selection_and_content_are_bound_to_one_task_attachment() -> Result<()> {
+    let task = json!({"attachments":[
+        {"id":"spec","title":"Yêu cầu.pdf","url":"https://attachments.clickup.com/spec.pdf"},
+        {"id":"sheet","title":"Test cases.xlsx","url":"https://attachments.clickup.com/cases.xlsx"},
+        {"id":"apk","title":"build.apk","url":"https://attachments.clickup.com/build.apk"}
+    ]});
+    let files = qa_files(&task);
+    assert_eq!(files.len(), 2);
+    let source = choose_qa_file(&files, "").unwrap();
+    assert_eq!(source.id, "sheet");
+    assert_eq!(choose_qa_file(&files, "spec").unwrap().id, "spec");
+    assert!(choose_qa_file(&files, "apk").is_none());
+    let mut excel = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    excel.start_file("xl/sharedStrings.xml", zip::write::SimpleFileOptions::default())?;
+    excel.write_all(b"<sst><si><t>Open GS</t></si></sst>")?;
+    excel.start_file("xl/worksheets/sheet1.xml", zip::write::SimpleFileOptions::default())?;
+    excel.write_all(br#"<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>Video plays</t></is></c></row></sheetData></worksheet>"#)?;
+    let bytes = excel.finish()?.into_inner();
+    let (read, block) = qa_content_with(&task, source.clone(), |url| {
+        assert!(url.ends_with("cases.xlsx"));
+        Ok(bytes)
+    })?;
+    assert_eq!(read.file, *source);
+    assert_eq!(read.digest.len(), 64);
+    assert!(id(&block["text"]).contains("A1: Open GS | B1: Video plays"));
+    let mut ambiguous = files.clone();
+    ambiguous[0].name = "QA v2.pdf".into();
+    assert!(choose_qa_file(&ambiguous, "").is_none());
+    Ok(())
+}
+
 pub fn gather(j: &mut Job, task: &V, comments: &[V], include: bool) -> Result<Blocks> {
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -206,6 +354,8 @@ fn gather_with(
                         | "csv"
                         | "json"
                         | "log"
+                        | "docx"
+                        | "xlsx"
                 ),
                 "chưa hỗ trợ định dạng"
             );
