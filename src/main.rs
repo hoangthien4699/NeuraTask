@@ -445,7 +445,8 @@ fn dispatch(a: &mut App, msg: Msg) -> iced::Task<Msg> {
             Msg::OpenClickUp(id) => (clickup_task_url(&id), Msg::ClickUpOpenFailed),
             Msg::OpenPullRequest(id) => (
                 a.data.jobs.iter().find(|job| job.id == id).and_then(|job| match &job.publication {
-                    pull_requests::Publication::Ready(url) if pull_requests::valid_link(url) => Some(url.clone()),
+                    pull_requests::Publication::Ready(url) | pull_requests::Publication::Merged(url)
+                        if pull_requests::valid_link(url) => Some(url.clone()),
                     _ => None,
                 }), Msg::PullRequestOpenFailed),
             _ => unreachable!(),
@@ -3549,9 +3550,15 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                 Space::new(0, 0).into()
             };
             let pr_action: Element<'_, Msg> = match &j.publication {
-                pull_requests::Publication::Ready(_) => button(text("Mở PR ↗").size(12).font(BOLD))
-                    .style(style::main_button).padding([4, 8])
-                    .on_press(Msg::OpenPullRequest(j.id.clone())).into(),
+                pull_requests::Publication::Ready(url) | pull_requests::Publication::Merged(url) => {
+                    if let Some(number) = pull_requests::link_number(url) {
+                        button(text(format!("Mở PR #{number} ↗")).size(12).font(BOLD))
+                            .style(style::main_button).padding([4, 8])
+                            .on_press(Msg::OpenPullRequest(j.id.clone())).into()
+                    } else {
+                        Space::new(0, 0).into()
+                    }
+                },
                 pull_requests::Publication::Failed(_) if !j.review_tree.is_empty() => button(text("Thử lại tạo PR").size(12))
                     .style(style::ghost).padding([4, 8]).on_press_maybe((!a.busy).then(||
                         Msg::Go(Action::RetryPullRequest(j.id.clone(), j.revision)))).into(),
@@ -3612,6 +3619,7 @@ fn view<'a>(a: &'a App) -> Element<'a, Msg> {
                     Wait => "Mình đang chờ tester phản hồi.",
                     Done => match &j.publication {
                         pull_requests::Publication::Ready(_) => "PR đã sẵn sàng để bạn review và merge.",
+                        pull_requests::Publication::Merged(_) => "PR đã được merge trên Git.",
                         pull_requests::Publication::Pending => "ClickUp đã Closed. Đang chuẩn bị PR.",
                         pull_requests::Publication::NoChanges => "Task đã Closed. Nhánh task không có thay đổi cần đưa vào PR.",
                         pull_requests::Publication::Failed(reason) => reason,

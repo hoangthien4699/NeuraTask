@@ -27,6 +27,7 @@ pub enum Publication {
     Pending,
     NoChanges,
     Ready(String),
+    Merged(String),
     Failed(String),
 }
 
@@ -653,10 +654,8 @@ fn push_reviewed_tree(
     Ok(true)
 }
 
-pub fn valid_link(value: &str) -> bool {
-    let Ok(url) = Url::parse(value) else {
-        return false;
-    };
+pub fn link_number(value: &str) -> Option<u64> {
+    let url = Url::parse(value).ok()?;
     if url.scheme() != "https"
         || url.port().is_some()
         || !url.username().is_empty()
@@ -664,16 +663,23 @@ pub fn valid_link(value: &str) -> bool {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return false;
+        return None;
     }
     let route = match url.host_str() {
         Some("github.com") => "pull",
         Some("bitbucket.org") => "pull-requests",
-        _ => return false,
+        _ => return None,
     };
     let path: Vec<_> = url.path_segments().into_iter().flatten().collect();
-    matches!(path.as_slice(), [owner, repo, kind, number]
-        if !owner.is_empty() && !repo.is_empty() && *kind == route && number.parse::<u64>().is_ok())
+    match path.as_slice() {
+        [owner, repo, kind, number] if !owner.is_empty() && !repo.is_empty() && *kind == route =>
+            number.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+pub fn valid_link(value: &str) -> bool {
+    link_number(value).is_some()
 }
 
 #[cfg(test)]
